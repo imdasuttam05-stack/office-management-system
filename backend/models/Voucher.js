@@ -30,6 +30,7 @@ const voucherSchema = new mongoose.Schema({
   totalCredit: { type: Number, required: true },
   sourceType: { type: String, default: "MANUAL", index: true },
   sourceId: { type: mongoose.Schema.Types.ObjectId, default: null, index: true },
+  sourceFingerprint: { type: String, default: undefined },
   billAllocations: { type: [billAllocationSchema], default: [] },
   reversesVoucherId: { type: mongoose.Schema.Types.ObjectId, ref: "Voucher", default: null },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
@@ -40,6 +41,11 @@ voucherSchema.index({ companyId: 1, financialYear: 1, sourceType: 1, sourceId: 1
   unique: true,
   partialFilterExpression: { sourceType: "REVERSAL", sourceId: { $type: "objectId" } },
   name: "uniq_accounting_reversal_source",
+});
+voucherSchema.index({ companyId: 1, financialYear: 1, sourceFingerprint: 1 }, {
+  unique: true,
+  partialFilterExpression: { sourceFingerprint: { $type: "string" } },
+  name: "uniq_company_book_import_fingerprint",
 });
 voucherSchema.plugin(companyScopePlugin, { financialYear: true });
 export default mongoose.model("Voucher", voucherSchema);

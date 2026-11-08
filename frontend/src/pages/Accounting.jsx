@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import AccountsMasterCatalog from "./AccountsMasterCatalog.jsx";
+import CompanyBookImport from "./CompanyBookImport.jsx";
 
 const API = (
   import.meta.env.VITE_API_URL ||
@@ -643,7 +644,7 @@ export default function Accounting({ initialTab = "groups" } = {}) {
             <h1>Accounts</h1>
 
             <p>
-              Groups · Ledgers · Voucher Entry · Register · Party Ledger
+              Groups · Ledgers · Voucher Entry · Register · Party Ledger · Company Book Import
             </p>
           </div>
         </div>
@@ -703,6 +704,13 @@ export default function Accounting({ initialTab = "groups" } = {}) {
             onClick={() => openTab("party-ledger")}
           >
             <span>Party Ledger</span>
+          </button>
+
+          <button
+            className={tab === "company-book" ? "top-tab active" : "top-tab"}
+            onClick={() => openTab("company-book")}
+          >
+            <span>Company Book Import</span>
           </button>
         </div>
       </div>
@@ -1142,6 +1150,10 @@ export default function Accounting({ initialTab = "groups" } = {}) {
             {partyLedgerMeta && partyLedgerRows.length === 0 && <div className="table-row"><span>No transactions found for the selected party and date range.</span></div>}
           </div>
         </div>
+      )}
+
+      {tab === "company-book" && (
+        <CompanyBookImport onImported={(data) => { setMessage(data?.message || "Company Book import completed."); loadAll(); setTab("register"); }} />
       )}
 
       {tab === "register" && (
