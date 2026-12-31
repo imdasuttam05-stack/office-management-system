@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytesseract
 from flask import Flask, jsonify, request
-from ocr import extract_text
+from ocr import extract_text, extract_with_gemini
 
 app = Flask(__name__)
 
@@ -52,7 +52,7 @@ def home():
     return jsonify({
         "status": "ok",
         "service": "Office Management OCR API",
-        "engine": "Tesseract",
+        "engine": "Gemini Vision + Tesseract fallback" if os.environ.get("GEMINI_API_KEY") else "Tesseract",
         "health": "/health",
     })
 
@@ -72,14 +72,14 @@ def health():
         if not OCR_API_SECRET:
             return jsonify({
                 "status": "not_ready",
-                "engine": "Tesseract",
+                "engine": "Gemini Vision + Tesseract fallback" if os.environ.get("GEMINI_API_KEY") else "Tesseract",
                 "message": "OCR_API_SECRET is not configured on the Python OCR service.",
             }), 503
 
         if missing_languages:
             return jsonify({
                 "status": "not_ready",
-                "engine": "Tesseract",
+                "engine": "Gemini Vision + Tesseract fallback" if os.environ.get("GEMINI_API_KEY") else "Tesseract",
                 "version": version,
                 "languages": sorted(installed_languages),
                 "missingLanguages": missing_languages,
@@ -87,7 +87,7 @@ def health():
 
         return jsonify({
             "status": "healthy",
-            "engine": "Tesseract",
+            "engine": "Gemini Vision + Tesseract fallback" if os.environ.get("GEMINI_API_KEY") else "Tesseract",
             "version": version,
             "languages": requested_languages,
             "securityConfigured": True,
@@ -140,9 +140,24 @@ def ocr():
             uploaded_file.save(temp_file)
             temp_path = temp_file.name
 
-        result = extract_text(temp_path, lang=OCR_LANG)
+        engine = "Tesseract"
+        ai_warning = ""
+        try:
+            result = extract_with_gemini(temp_path)
+            if result is not None:
+                engine = "Gemini Vision"
+            else:
+                result = extract_text(temp_path, lang=OCR_LANG)
+        except Exception as ai_error:
+            # Keep the voucher scanner usable even if the optional AI provider
+            # is rate-limited, unavailable, or temporarily misconfigured.
+            logger.warning("Gemini OCR unavailable; using Tesseract fallback: %s", ai_error)
+            ai_warning = "AI reading was unavailable; local OCR was used instead."
+            result = extract_text(temp_path, lang=OCR_LANG)
+            engine = "Tesseract fallback"
+
         elapsed_seconds = time.monotonic() - started_at
-        logger.info("OCR completed in %.2fs; file=%s", elapsed_seconds, extension)
+        logger.info("OCR completed in %.2fs; file=%s; engine=%s", elapsed_seconds, extension, engine)
 
         return jsonify({
             "success": True,
@@ -150,6 +165,8 @@ def ocr():
             "lines": result.get("lines", [])[:500],
             "confidence": result.get("confidence"),
             "fields": result.get("fields", {}),
+            "engine": result.get("engine") or engine,
+            "warning": ai_warning,
         }), 200
 
     except RuntimeError as error:

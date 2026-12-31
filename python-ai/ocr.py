@@ -1,5 +1,10 @@
+import base64
+import json
 import os
 import re
+import urllib.error
+import urllib.request
+
 import pytesseract
 from PIL import Image, ImageOps, ImageEnhance, ImageFilter
 
@@ -618,3 +623,178 @@ def extract_text(image_path, lang="eng"):
             "fields": fields,
             "orientation": rotate_angle,
         }
+
+
+GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_TIMEOUT_SECONDS = max(15, int(os.environ.get("GEMINI_OCR_TIMEOUT_SECONDS", "90")))
+
+
+def _normalise_ai_date(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    match = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", raw)
+    if match:
+        year, month, day = map(int, match.groups())
+    else:
+        match = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", raw)
+        if not match:
+            return ""
+        day, month, year = map(int, match.groups())
+    if year < 2000 or year > 2100 or not 1 <= month <= 12 or not 1 <= day <= 31:
+        return ""
+    # Validate calendar dates without accepting impossible dates such as 31 February.
+    import datetime
+    try:
+        return datetime.date(year, month, day).isoformat()
+    except ValueError:
+        return ""
+
+
+def _normalise_ai_amount(value):
+    raw = str(value or "").replace(",", "").replace("₹", "").replace("Rs.", "")
+    raw = re.sub(r"[^0-9.]", "", raw.strip())
+    if not raw or raw.count(".") > 1:
+        return ""
+    try:
+        amount = float(raw)
+    except ValueError:
+        return ""
+    if amount <= 0 or amount > 1_000_000_000:
+        return ""
+    return str(int(amount)) if amount.is_integer() else f"{amount:.2f}".rstrip("0").rstrip(".")
+
+
+def _extract_gemini_json(response_payload):
+    candidates = response_payload.get("candidates") or []
+    if not candidates:
+        raise ValueError("The AI OCR service returned no result.")
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    answer = "\n".join(str(part.get("text", "")) for part in parts if part.get("text"))
+    if not answer.strip():
+        raise ValueError("The AI OCR service returned an empty result.")
+    # JSON mode is requested, but this also safely tolerates code fences.
+    start = answer.find("{")
+    end = answer.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("The AI OCR service did not return valid structured fields.")
+    parsed = json.loads(answer[start:end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("The AI OCR service returned an invalid field structure.")
+    return parsed, answer
+
+
+def extract_with_gemini(image_path):
+    """Read a typed or handwritten expense voucher with Gemini Vision.
+
+    Returns None when GEMINI_API_KEY is not configured. Raises on a provider
+    error so the caller can fall back to the local Tesseract extractor.
+    """
+    api_key = str(os.environ.get("GEMINI_API_KEY", "")).strip()
+    if not api_key:
+        return None
+
+    model = str(os.environ.get("GEMINI_MODEL", GEMINI_DEFAULT_MODEL)).strip() or GEMINI_DEFAULT_MODEL
+    with Image.open(image_path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        # Keep the uploaded image readable while limiting outbound payload size.
+        max_side = min(4000, max(1200, int(os.environ.get("GEMINI_OCR_MAX_SIDE", "2600"))))
+        if max(image.size) > max_side:
+            ratio = max_side / max(image.size)
+            image = image.resize(
+                (max(1, round(image.width * ratio)), max(1, round(image.height * ratio))),
+                Image.Resampling.LANCZOS,
+            )
+        from io import BytesIO
+        buffer = BytesIO()
+        image.save(buffer, format="JPEG", quality=92, optimize=True)
+        image_bytes = buffer.getvalue()
+
+    prompt = """You are an accurate expense-voucher data extraction system for an Indian business.
+Read the attached photo. It may be a printed/typed invoice, a handwritten payment voucher, or a phone-camera photograph. Read handwritten text carefully, including blue-ink entries. Correct only obvious OCR spelling errors when the meaning is certain.
+
+Return ONLY one JSON object with exactly these keys:
+{
+  "date": "YYYY-MM-DD or empty string",
+  "natureOfExpense": "expense category/name or empty string",
+  "amount": "numeric amount only, no currency symbol or commas, or empty string",
+  "gpayNo": "UPI/GPay/transaction reference only when explicitly visible, otherwise empty string",
+  "payeeName": "person/vendor actually named as Pay To/Payee, otherwise empty string",
+  "billNo": "bill/invoice/voucher/receipt number when explicitly visible, otherwise empty string",
+  "description": "particulars/remark/description, preserve useful text, otherwise empty string",
+  "rawText": "all readable document text in a compact transcription",
+  "confidence": 0
+}
+
+Rules:
+- Never invent or infer a date, amount, payee, invoice number, UPI reference, or description.
+- If a field is unclear or not visible, return an empty string for that field.
+- For amount, use the final/total amount payable, not a line-item amount, subtotal, tax, or advance unless it is explicitly the amount paid.
+- For Indian dates, interpret DD/MM/YYYY, DD-MM-YYYY or DD.MM.YYYY as day-first.
+- Return confidence as an integer from 0 to 100 reflecting overall readability; do not use confidence to invent missing values.
+- Use English text for the field names, but preserve the actual words in handwritten particulars. Bengali handwritten entries may be transcribed in Bengali if that is what is written.
+- Return valid JSON only, with no Markdown fences or explanation."""
+
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"text": prompt},
+                {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(image_bytes).decode("ascii")}},
+            ],
+        }],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 2048,
+        },
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=GEMINI_TIMEOUT_SECONDS) as response:
+            response_payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"Gemini OCR API returned HTTP {error.code}: {detail}") from error
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise RuntimeError(f"Gemini OCR connection failed: {error}") from error
+
+    parsed, answer = _extract_gemini_json(response_payload)
+    fields = {
+        "date": _normalise_ai_date(parsed.get("date")),
+        "natureOfExpense": str(parsed.get("natureOfExpense") or "").strip()[:150],
+        "amount": _normalise_ai_amount(parsed.get("amount")),
+        "gpayNo": str(parsed.get("gpayNo") or "").strip()[:120],
+        "payeeName": str(parsed.get("payeeName") or "").strip()[:150],
+        "billNo": str(parsed.get("billNo") or "").strip()[:120],
+        "description": str(parsed.get("description") or "").strip()[:2000],
+    }
+    # Remove obvious label echoes and empty/noisy values rather than presenting them as data.
+    label_only = {"date", "amount", "payee", "payee name", "particulars", "description", "remark", "bill no", "invoice no"}
+    for key in ("natureOfExpense", "gpayNo", "payeeName", "billNo", "description"):
+        if fields[key].strip().lower() in label_only:
+            fields[key] = ""
+    confidence = parsed.get("confidence")
+    try:
+        confidence = max(0, min(100, int(float(confidence))))
+    except (TypeError, ValueError):
+        confidence = None
+
+    raw_text = str(parsed.get("rawText") or "").strip()
+    if not raw_text:
+        raw_text = answer[:12000]
+    return {
+        "text": raw_text[:20000],
+        "lines": [line.strip() for line in raw_text.splitlines() if line.strip()][:500],
+        "confidence": confidence,
+        "fields": fields,
+        "engine": "Gemini Vision",
+    }
