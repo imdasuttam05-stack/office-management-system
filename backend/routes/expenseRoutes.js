@@ -8,6 +8,9 @@ import {
   deleteExpense,
   approveExpense,
   rejectExpense,
+  getExpenseNatures,
+  createExpenseNature,
+  exportExpenseReportExcel,
 } from "../controllers/expenseController.js";
 
 import auth from "../middleware/auth.js";
@@ -27,6 +30,24 @@ router.get(
   "/",
   requirePermission("expense.view"),
   getExpenses
+);
+
+router.get(
+  "/natures",
+  requirePermission("expense.view", "expense.create"),
+  getExpenseNatures
+);
+
+router.post(
+  "/natures",
+  requirePermission("expense.create"),
+  createExpenseNature
+);
+
+router.get(
+  "/report.xlsx",
+  requirePermission("expense.view"),
+  exportExpenseReportExcel
 );
 
 router.get(

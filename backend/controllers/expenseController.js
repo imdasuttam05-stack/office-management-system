@@ -1,5 +1,7 @@
 import mongoose from "mongoose";
 import Expense from "../models/Expense.js";
+import ExpenseNature from "../models/ExpenseNature.js";
+import XLSX from "xlsx";
 
 /* =========================================================
    HELPERS
@@ -1118,5 +1120,182 @@ export const rejectExpense = async (
       message:
         "Unable to reject expense.",
     });
+  }
+};
+
+
+/* =========================================================
+   EXPENSE NATURE MASTER
+========================================================= */
+
+function normalizeNatureName(value) {
+  return cleanString(value, 150)
+    .normalize("NFKC")
+    .toLocaleLowerCase("en-IN")
+    .replace(/\s+/g, " ");
+}
+
+export const getExpenseNatures = async (req, res) => {
+  try {
+    const [savedNatures, usedNatures] = await Promise.all([
+      ExpenseNature.find({ isActive: true }).sort({ name: 1 }).lean(),
+      Expense.distinct("natureOfExpense", { isDeleted: false }),
+    ]);
+
+    const names = new Map();
+    for (const item of savedNatures) {
+      const name = cleanString(item.name, 150);
+      if (name) names.set(normalizeNatureName(name), name);
+    }
+    for (const item of usedNatures) {
+      const name = cleanString(item, 150);
+      if (name && !names.has(normalizeNatureName(name))) {
+        names.set(normalizeNatureName(name), name);
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      natures: [...names.values()].sort((a, b) => a.localeCompare(b, "en-IN")),
+    });
+  } catch (error) {
+    console.error("GET EXPENSE NATURES ERROR:", error?.message || error);
+    return res.status(500).json({ success: false, message: "Unable to load expense nature options." });
+  }
+};
+
+export const createExpenseNature = async (req, res) => {
+  try {
+    const name = cleanString(req.body?.name, 150);
+    const normalizedName = normalizeNatureName(name);
+    if (!name) {
+      return res.status(400).json({ success: false, message: "Please enter a nature name." });
+    }
+
+    let nature = await ExpenseNature.findOne({ normalizedName, isActive: true });
+    if (!nature) {
+      try {
+        nature = await ExpenseNature.create({
+          name,
+          normalizedName,
+          createdBy: req.user?._id || null,
+        });
+      } catch (error) {
+        if (error?.code !== 11000) throw error;
+        nature = await ExpenseNature.findOne({ normalizedName, isActive: true });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Expense nature is available in the dropdown.",
+      nature: nature ? { _id: nature._id, name: nature.name } : { name },
+    });
+  } catch (error) {
+    console.error("CREATE EXPENSE NATURE ERROR:", error?.message || error);
+    return res.status(500).json({ success: false, message: "Unable to save expense nature." });
+  }
+};
+
+/* =========================================================
+   FILTERED EXPENSE REPORT EXPORT (EXCEL)
+========================================================= */
+
+function getExpenseReportFilter(req) {
+  const filter = { isDeleted: false };
+  if (!canSeeAllExpenses(req)) filter.createdBy = req.user._id;
+
+  const from = parseDate(req.query.from);
+  const to = parseDate(req.query.to);
+  if (from || to) {
+    filter.date = {};
+    if (from) filter.date.$gte = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate()));
+    if (to) {
+      const end = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate() + 1));
+      filter.date.$lt = end;
+    }
+  }
+
+  const payee = cleanString(req.query.payee, 150);
+  const nature = cleanString(req.query.nature, 150);
+  const status = cleanString(req.query.status, 30);
+  if (payee) filter.payeeName = { $regex: `^${escapeRegex(payee)}$`, $options: "i" };
+  if (nature) filter.natureOfExpense = { $regex: `^${escapeRegex(nature)}$`, $options: "i" };
+  if (["pending", "approved", "rejected"].includes(status)) filter.status = status;
+  return filter;
+}
+
+function reportDateKey(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+}
+
+export const exportExpenseReportExcel = async (req, res) => {
+  try {
+    if (!req.user?._id) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+
+    const expenses = await Expense.find(getExpenseReportFilter(req))
+      .populate("createdBy", "name email")
+      .sort({ date: 1, payeeName: 1, createdAt: 1 })
+      .lean();
+
+    const detailRows = expenses.map((item) => ({
+      Date: reportDateKey(item.date),
+      Payee: item.payeeName || "",
+      Nature: item.natureOfExpense || "",
+      Amount: Number(item.amount || 0),
+      "Bill No": item.billNo || "",
+      "UPI / GPay No": item.gpayNo || "",
+      Description: item.description || "",
+      Status: item.status || "pending",
+      "Entered By": item.createdBy?.name || item.createdBy?.email || "",
+    }));
+
+    const dateTotals = new Map();
+    const payeeTotals = new Map();
+    for (const item of expenses) {
+      const date = reportDateKey(item.date);
+      const payee = cleanString(item.payeeName, 150) || "Unknown";
+      const amount = Number(item.amount || 0);
+      const dateEntry = dateTotals.get(date) || { Date: date, Vouchers: 0, Amount: 0 };
+      dateEntry.Vouchers += 1;
+      dateEntry.Amount += amount;
+      dateTotals.set(date, dateEntry);
+      const payeeEntry = payeeTotals.get(payee) || { Payee: payee, Vouchers: 0, Amount: 0 };
+      payeeEntry.Vouchers += 1;
+      payeeEntry.Amount += amount;
+      payeeTotals.set(payee, payeeEntry);
+    }
+
+    const workbook = XLSX.utils.book_new();
+    const detailsSheet = XLSX.utils.json_to_sheet(detailRows.length ? detailRows : [{ Message: "No expenses found for the selected filters." }]);
+    detailsSheet["!cols"] = [
+      { wch: 13 }, { wch: 24 }, { wch: 26 }, { wch: 14 }, { wch: 18 },
+      { wch: 22 }, { wch: 34 }, { wch: 14 }, { wch: 24 },
+    ];
+    XLSX.utils.book_append_sheet(workbook, detailsSheet, "Expense Details");
+
+    const dateSheet = XLSX.utils.json_to_sheet([...dateTotals.values()].sort((a, b) => a.Date.localeCompare(b.Date)));
+    dateSheet["!cols"] = [{ wch: 16 }, { wch: 14 }, { wch: 18 }];
+    XLSX.utils.book_append_sheet(workbook, dateSheet, "Date Wise Summary");
+
+    const payeeSheet = XLSX.utils.json_to_sheet([...payeeTotals.values()].sort((a, b) => a.Payee.localeCompare(b.Payee)));
+    payeeSheet["!cols"] = [{ wch: 28 }, { wch: 14 }, { wch: 18 }];
+    XLSX.utils.book_append_sheet(workbook, payeeSheet, "Payee Wise Summary");
+
+    const buffer = XLSX.write(workbook, { bookType: "xlsx", type: "buffer" });
+    const fromName = cleanString(req.query.from, 10).replace(/[^0-9-]/g, "") || "all";
+    const toName = cleanString(req.query.to, 10).replace(/[^0-9-]/g, "") || "all";
+    const filename = `expense-report_${fromName}_to_${toName}.xlsx`;
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Content-Length", buffer.length);
+    return res.status(200).send(buffer);
+  } catch (error) {
+    console.error("EXPORT EXPENSE REPORT ERROR:", error?.stack || error?.message || error);
+    return res.status(500).json({ success: false, message: "Unable to export expense report." });
   }
 };
