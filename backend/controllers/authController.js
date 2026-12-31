@@ -111,7 +111,7 @@ function signAccessToken(user, sessionId) {
 
 async function issueRefreshToken(req, res, user, sessionId = createSessionId()) {
   const rawToken = createOpaqueToken();
-  const ttlDays = Math.max(1, Number(process.env.REFRESH_TOKEN_DAYS || 7));
+  const ttlDays = Math.max(1, Number(process.env.REFRESH_TOKEN_DAYS || 30));
 
   await RefreshToken.create({
     tokenHash: sha256(rawToken),

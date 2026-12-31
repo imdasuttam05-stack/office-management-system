@@ -32,7 +32,11 @@ export function safeEqualStrings(a, b) {
 
 export function refreshCookieOptions() {
   const production = process.env.NODE_ENV === "production";
-  const crossSite = String(process.env.COOKIE_CROSS_SITE || "false") === "true";
+  // This project runs its frontend on Vercel and its API on Render, which are
+  // cross-site. Production must use SameSite=None so the refresh cookie is
+  // sent with credentialed API calls. Local development may opt in explicitly.
+  const configuredCrossSite = String(process.env.COOKIE_CROSS_SITE || "").toLowerCase();
+  const crossSite = production || configuredCrossSite === "true";
 
   return {
     httpOnly: true,
@@ -40,7 +44,7 @@ export function refreshCookieOptions() {
     sameSite: crossSite ? "none" : "lax",
     path: "/api/auth",
     maxAge:
-      Number(process.env.REFRESH_TOKEN_DAYS || 7) *
+      Number(process.env.REFRESH_TOKEN_DAYS || 30) *
       24 *
       60 *
       60 *

@@ -26,14 +26,19 @@ function hasPermission(req, permission) {
     req.permissions?.includes(permission);
 }
 
+function isExpenseAdmin(req) {
+  return Boolean(req.user?.isMainAdmin) ||
+    String(req.user?.role || "").trim().toLowerCase() === "admin";
+}
+
 function canSeeAllExpenses(req) {
-  // Seeing the Expense module does not automatically expose every employee's
-  // vouchers. Only the separate viewAll permission grants the full register.
-  return hasPermission(req, "expense.viewAll");
+  // Admin users can see the complete Expense register. Other roles need the
+  // explicit expense.viewAll permission; expense.view alone is not enough.
+  return isExpenseAdmin(req) || hasPermission(req, "expense.viewAll");
 }
 
 function canManageExpense(req, expense) {
-  if (canSeeAllExpenses(req)) {
+  if (isExpenseAdmin(req) || canSeeAllExpenses(req)) {
     return true;
   }
 
@@ -639,19 +644,12 @@ export const updateExpense = async (
       });
     }
 
-    /*
-      Only pending expenses
-      can be edited.
-    */
-
-    if (
-      expense.status !==
-      "pending"
-    ) {
+    // Admins may correct a voucher even after approval/rejection. Non-admin
+    // editors (where enabled) remain restricted to their own pending vouchers.
+    if (!isExpenseAdmin(req) && expense.status !== "pending") {
       return res.status(409).json({
         success: false,
-        message:
-          "Approved or rejected expenses cannot be edited.",
+        message: "Only pending expenses can be edited by non-admin users.",
       });
     }
 

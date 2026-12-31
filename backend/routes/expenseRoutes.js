@@ -20,6 +20,19 @@ import requirePermission from "../middleware/permission.js";
 const router = express.Router();
 router.use(auth, requireCompanyContext);
 
+function requireExpenseAdmin(req, res, next) {
+  const isAdmin = Boolean(req.user?.isMainAdmin) ||
+    String(req.user?.role || "").trim().toLowerCase() === "admin";
+  if (!isAdmin) {
+    return res.status(403).json({
+      success: false,
+      message: "Only an Admin can perform this Expense action.",
+    });
+  }
+  return next();
+}
+
+
 router.post(
   "/",
   requirePermission("expense.create"),
@@ -40,7 +53,7 @@ router.get(
 
 router.post(
   "/natures",
-  requirePermission("expense.create"),
+  requireExpenseAdmin,
   createExpenseNature
 );
 
@@ -58,7 +71,7 @@ router.get(
 
 router.put(
   "/:id",
-  requirePermission("expense.edit"),
+  requireExpenseAdmin,
   updateExpense
 );
 
