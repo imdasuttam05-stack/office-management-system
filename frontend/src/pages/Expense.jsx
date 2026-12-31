@@ -71,6 +71,63 @@ const initialForm = {
   description: "",
 };
 
+function normalizeNatureText(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .toLocaleLowerCase("en-IN")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function editDistance(left, right) {
+  const a = Array.from(left);
+  const b = Array.from(right);
+  const row = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    let previous = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const old = row[j];
+      row[j] = Math.min(
+        row[j] + 1,
+        row[j - 1] + 1,
+        previous + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+      previous = old;
+    }
+  }
+  return row[b.length];
+}
+
+function findNatureMatch(candidate, options) {
+  const target = normalizeNatureText(candidate);
+  if (!target) return "";
+  const normalizedOptions = (options || []).map((name) => ({ name, value: normalizeNatureText(name) }));
+  const exact = normalizedOptions.find((item) => item.value === target);
+  if (exact) return exact.name;
+
+  let best = null;
+  for (const item of normalizedOptions) {
+    if (!item.value) continue;
+    const longest = Math.max(target.length, item.value.length, 1);
+    const score = 1 - editDistance(target, item.value) / longest;
+    const targetTokens = new Set(target.split(" "));
+    const optionTokens = new Set(item.value.split(" "));
+    const intersection = [...targetTokens].filter((token) => optionTokens.has(token)).length;
+    const tokenScore = intersection / Math.max(targetTokens.size, optionTokens.size, 1);
+    const combined = Math.max(score, tokenScore * 0.92);
+    if (!best || combined > best.score) best = { name: item.name, score: combined };
+  }
+  return best && best.score >= 0.82 ? best.name : "";
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>\"]/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;",
+  }[character]));
+}
+
 /* =========================================================
    COMPONENT
 ========================================================= */
@@ -86,6 +143,18 @@ export default function Expense() {
   const [form, setForm] = useState(initialForm);
 
   const [expenses, setExpenses] = useState([]);
+  const [natureOptions, setNatureOptions] = useState([]);
+  const [showNaturePrompt, setShowNaturePrompt] = useState(false);
+  const [pendingNatureCandidate, setPendingNatureCandidate] = useState("");
+  const [naturePromptSource, setNaturePromptSource] = useState("manual");
+  const [savingNature, setSavingNature] = useState(false);
+  const [reportFilters, setReportFilters] = useState({
+    from: "",
+    to: "",
+    payee: "",
+    nature: "",
+  });
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [loadingExpenses, setLoadingExpenses] = useState(false);
@@ -116,6 +185,7 @@ export default function Expense() {
 
   useEffect(() => {
     loadExpenses();
+    loadExpenseNatures();
   }, []);
 
   /* =========================================================
@@ -171,6 +241,74 @@ export default function Expense() {
       );
     } finally {
       setLoadingExpenses(false);
+    }
+  }
+
+  async function loadExpenseNatures() {
+    if (!canViewExpenses && !canCreateExpense) return;
+    try {
+      const response = await fetch(API_URL + "/api/expenses/natures", {
+        method: "GET",
+        headers: getAuthHeaders(),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load expense nature options.");
+      setNatureOptions(Array.isArray(data.natures) ? data.natures : []);
+    } catch (err) {
+      console.warn("Expense nature options could not be loaded:", err.message);
+    }
+  }
+
+  function handleNatureChange(event) {
+    const value = event.target.value;
+    if (value === "__add_new__") {
+      setPendingNatureCandidate("");
+      setNaturePromptSource("manual");
+      setShowNaturePrompt(true);
+      return;
+    }
+    setForm((previous) => ({ ...previous, natureOfExpense: value }));
+    setError("");
+    setMessage("");
+  }
+
+  function cancelNaturePrompt() {
+    setShowNaturePrompt(false);
+    setPendingNatureCandidate("");
+    if (naturePromptSource === "scan") {
+      setMessage("The scanned Nature was not added. Please select an existing Nature from the dropdown.");
+    }
+  }
+
+  async function saveNewNature() {
+    const name = String(pendingNatureCandidate || "").trim();
+    if (!name) {
+      setError("Please enter the new Nature name.");
+      return;
+    }
+    try {
+      setSavingNature(true);
+      setError("");
+      const response = await fetch(API_URL + "/api/expenses/natures", {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ name }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.message || "Unable to add Nature.");
+      const savedName = data.nature?.name || name;
+      setNatureOptions((previous) => {
+        const alreadyExists = previous.some((item) => normalizeNatureText(item) === normalizeNatureText(savedName));
+        return alreadyExists ? previous : [...previous, savedName].sort((a, b) => a.localeCompare(b, "en-IN"));
+      });
+      setForm((previous) => ({ ...previous, natureOfExpense: savedName }));
+      setShowNaturePrompt(false);
+      setPendingNatureCandidate("");
+      setMessage(`Nature “${savedName}” added to the dropdown and selected.`);
+    } catch (err) {
+      setError(err.message || "Unable to add Nature.");
+    } finally {
+      setSavingNature(false);
     }
   }
 
@@ -497,9 +635,13 @@ export default function Expense() {
       setOcrTextPreview(rawPreview);
       // Keep manually entered values intact; only replace a form value when
       // the scan returned a non-empty, validated value for that field.
+      const scannedNature = String(ocrFields.natureOfExpense || "").trim();
+      const matchedNature = scannedNature ? findNatureMatch(scannedNature, natureOptions) : "";
       const detectedFields = {
         date: normalizeOcrDate(ocrFields.date),
-        natureOfExpense: String(ocrFields.natureOfExpense || "").trim(),
+        // The Nature dropdown only accepts saved names. An unmatched scan is
+        // held for explicit confirmation before it becomes a new dropdown item.
+        natureOfExpense: matchedNature,
         amount: normalizeOcrAmount(ocrFields.amount),
         gpayNo: String(ocrFields.gpayNo || "").trim(),
         payeeName: String(ocrFields.payeeName || "").trim(),
@@ -516,7 +658,7 @@ export default function Expense() {
         description: "Description / Remark",
       };
       const detectedNames = Object.keys(fieldLabels).filter(
-        (key) => Boolean(detectedFields[key])
+        (key) => Boolean(detectedFields[key]) || (key === "natureOfExpense" && Boolean(scannedNature))
       );
 
       setForm((previous) => {
@@ -524,8 +666,15 @@ export default function Expense() {
         Object.entries(detectedFields).forEach(([key, value]) => {
           if (value !== "") next[key] = value;
         });
+        if (scannedNature && !matchedNature) next.natureOfExpense = "";
         return next;
       });
+
+      if (scannedNature && !matchedNature) {
+        setPendingNatureCandidate(scannedNature);
+        setNaturePromptSource("scan");
+        setShowNaturePrompt(true);
+      }
 
       const engineText = data.engine ? ` Using ${data.engine}.` : "";
       const warningText = data.warning ? ` ${data.warning}` : "";
@@ -538,8 +687,11 @@ export default function Expense() {
         const confidenceText = data.confidence != null
           ? ` (${Number(data.confidence).toFixed(0)}% confidence)`
           : "";
+        const natureNote = scannedNature && !matchedNature
+          ? ` The scanned Nature “${scannedNature}” is not in the dropdown; confirm whether to add it.`
+          : "";
         setMessage(
-          `Filled ${detectedNames.length} of 7 expense fields${confidenceText}: ${detectedLabels}. Please verify all values before saving.${engineText}${warningText}`
+          `Filled ${detectedNames.length} of 7 expense fields${confidenceText}: ${detectedLabels}. Please verify all values before saving.${natureNote}${engineText}${warningText}`
         );
       }
 
@@ -938,6 +1090,115 @@ export default function Expense() {
       0
     );
 
+  function updateReportFilter(event) {
+    const { name, value } = event.target;
+    setReportFilters((previous) => ({ ...previous, [name]: value }));
+  }
+
+  function expenseDateKey(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toISOString().slice(0, 10);
+  }
+
+  const reportRows = expenses.filter((expense) => {
+    const dateKey = expenseDateKey(expense.date);
+    const payeeMatches = !reportFilters.payee || String(expense.payeeName || "").toLocaleLowerCase("en-IN") === reportFilters.payee.toLocaleLowerCase("en-IN");
+    const natureMatches = !reportFilters.nature || String(expense.natureOfExpense || "").toLocaleLowerCase("en-IN") === reportFilters.nature.toLocaleLowerCase("en-IN");
+    const fromMatches = !reportFilters.from || dateKey >= reportFilters.from;
+    const toMatches = !reportFilters.to || dateKey <= reportFilters.to;
+    return payeeMatches && natureMatches && fromMatches && toMatches;
+  }).sort((a, b) => new Date(a.date) - new Date(b.date));
+
+  const reportTotal = reportRows.reduce((total, item) => total + Number(item.amount || 0), 0);
+  const dateWiseSummary = Object.values(reportRows.reduce((accumulator, item) => {
+    const key = expenseDateKey(item.date) || "Unknown";
+    if (!accumulator[key]) accumulator[key] = { label: key, count: 0, amount: 0 };
+    accumulator[key].count += 1;
+    accumulator[key].amount += Number(item.amount || 0);
+    return accumulator;
+  }, {})).sort((a, b) => a.label.localeCompare(b.label));
+  const payeeWiseSummary = Object.values(reportRows.reduce((accumulator, item) => {
+    const key = String(item.payeeName || "Unknown").trim() || "Unknown";
+    if (!accumulator[key]) accumulator[key] = { label: key, count: 0, amount: 0 };
+    accumulator[key].count += 1;
+    accumulator[key].amount += Number(item.amount || 0);
+    return accumulator;
+  }, {})).sort((a, b) => b.amount - a.amount);
+
+  function buildReportQuery() {
+    const params = new URLSearchParams();
+    if (reportFilters.from) params.set("from", reportFilters.from);
+    if (reportFilters.to) params.set("to", reportFilters.to);
+    if (reportFilters.payee) params.set("payee", reportFilters.payee);
+    if (reportFilters.nature) params.set("nature", reportFilters.nature);
+    return params.toString();
+  }
+
+  async function downloadExcelReport() {
+    try {
+      setExportingExcel(true);
+      setError("");
+      const query = buildReportQuery();
+      const response = await fetch(`${API_URL}/api/expenses/report.xlsx${query ? `?${query}` : ""}`, {
+        method: "GET",
+        headers: getAuthHeaders(),
+      });
+      if (!response.ok) {
+        let messageText = "Unable to download Excel report.";
+        try { const data = await response.json(); messageText = data.message || messageText; } catch {}
+        throw new Error(messageText);
+      }
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = `Expense-Report-${reportFilters.from || "All"}-to-${reportFilters.to || "All"}.xlsx`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(objectUrl);
+      setMessage("Excel expense report downloaded successfully.");
+    } catch (err) {
+      setError(err.message || "Unable to download Excel report.");
+    } finally {
+      setExportingExcel(false);
+    }
+  }
+
+  function downloadPdfReport() {
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      setError("Please allow pop-ups for this site to create the PDF report.");
+      return;
+    }
+    const detailRows = reportRows.map((item) => `
+      <tr>
+        <td>${escapeHtml(formatDate(item.date))}</td>
+        <td>${escapeHtml(item.payeeName || "-")}</td>
+        <td>${escapeHtml(item.natureOfExpense || "-")}</td>
+        <td>${escapeHtml(item.billNo || "-")}</td>
+        <td class="amount">${escapeHtml(formatAmount(item.amount))}</td>
+        <td>${escapeHtml(item.status || "pending")}</td>
+      </tr>`).join("");
+    const dateRows = dateWiseSummary.map((item) => `<tr><td>${escapeHtml(item.label)}</td><td>${item.count}</td><td class="amount">${escapeHtml(formatAmount(item.amount))}</td></tr>`).join("");
+    const payeeRows = payeeWiseSummary.map((item) => `<tr><td>${escapeHtml(item.label)}</td><td>${item.count}</td><td class="amount">${escapeHtml(formatAmount(item.amount))}</td></tr>`).join("");
+    const period = `${reportFilters.from || "All dates"} to ${reportFilters.to || "All dates"}`;
+    const selectedPayee = reportFilters.payee || "All payees";
+    const selectedNature = reportFilters.nature || "All nature";
+    printWindow.document.open();
+    printWindow.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Expense Report</title><style>
+      body{font-family:Arial, sans-serif;color:#172b4d;padding:24px;font-size:11px}h1{font-size:22px;margin:0 0 6px}h2{font-size:15px;margin:22px 0 8px}.muted{color:#64748b;margin:0 0 14px}.summary{display:flex;gap:24px;margin:14px 0 20px}.summary div{border:1px solid #dbe3ef;padding:10px 14px;border-radius:8px}.summary b{display:block;font-size:16px;margin-top:4px}table{width:100%;border-collapse:collapse;margin:8px 0 16px}th,td{border:1px solid #dbe3ef;padding:7px;text-align:left;vertical-align:top}th{background:#f1f5f9}td.amount{text-align:right;white-space:nowrap}.empty{padding:14px;text-align:center;color:#64748b}@media print{body{padding:0}h2{break-after:avoid}table{break-inside:auto}tr{break-inside:avoid}}
+      </style></head><body>
+      <h1>Expense Report</h1><p class="muted">Period: ${escapeHtml(period)} | Payee: ${escapeHtml(selectedPayee)} | Nature: ${escapeHtml(selectedNature)} | Generated: ${escapeHtml(new Date().toLocaleString("en-IN"))}</p>
+      <div class="summary"><div>Vouchers<b>${reportRows.length}</b></div><div>Total Amount<b>${escapeHtml(formatAmount(reportTotal))}</b></div></div>
+      <h2>Expense Details</h2><table><thead><tr><th>Date</th><th>Payee</th><th>Nature</th><th>Bill No</th><th>Amount</th><th>Status</th></tr></thead><tbody>${detailRows || '<tr><td colspan="6" class="empty">No expenses found for selected filters.</td></tr>'}</tbody></table>
+      <h2>Date-wise Summary</h2><table><thead><tr><th>Date</th><th>Vouchers</th><th>Total Amount</th></tr></thead><tbody>${dateRows || '<tr><td colspan="3" class="empty">No data</td></tr>'}</tbody></table>
+      <h2>Payee-wise Summary</h2><table><thead><tr><th>Payee</th><th>Vouchers</th><th>Total Amount</th></tr></thead><tbody>${payeeRows || '<tr><td colspan="3" class="empty">No data</td></tr>'}</tbody></table>
+      <script>window.onload=function(){window.focus();window.print();};<\/script></body></html>`);
+    printWindow.document.close();
+  }
+
   /* =========================================================
      UI
   ========================================================= */
@@ -1088,6 +1349,56 @@ export default function Expense() {
       </div>
       )}
 
+      {/* DATE / PAYEE / NATURE EXPENSE REPORT */}
+      {canViewExpenses && (
+        <section className="expense-report-card">
+          <div className="report-heading-row">
+            <div>
+              <h2>Expense Report</h2>
+              <p>Date-wise and Payee-wise expense statement</p>
+            </div>
+            <div className="report-download-actions">
+              <button type="button" className="report-excel-button" onClick={downloadExcelReport} disabled={exportingExcel}>
+                {exportingExcel ? "Preparing Excel..." : "⬇ Download Excel"}
+              </button>
+              <button type="button" className="report-pdf-button" onClick={downloadPdfReport}>
+                ⬇ Download PDF
+              </button>
+            </div>
+          </div>
+
+          <div className="report-filter-grid">
+            <div className="field"><label>From Date</label><input type="date" name="from" value={reportFilters.from} onChange={updateReportFilter} /></div>
+            <div className="field"><label>To Date</label><input type="date" name="to" value={reportFilters.to} min={reportFilters.from || undefined} onChange={updateReportFilter} /></div>
+            <div className="field"><label>Payee Name</label><select name="payee" value={reportFilters.payee} onChange={updateReportFilter}><option value="">All Payees</option>{[...new Set(expenses.map((item) => String(item.payeeName || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, "en-IN")).map((name) => <option key={name} value={name}>{name}</option>)}</select></div>
+            <div className="field"><label>Nature</label><select name="nature" value={reportFilters.nature} onChange={updateReportFilter}><option value="">All Nature</option>{natureOptions.map((name) => <option key={name} value={name}>{name}</option>)}</select></div>
+            <div className="report-filter-reset"><button type="button" onClick={() => setReportFilters({ from: "", to: "", payee: "", nature: "" })}>Reset Filters</button></div>
+          </div>
+
+          <div className="report-summary-strip">
+            <div><span>Matching Vouchers</span><strong>{reportRows.length}</strong></div>
+            <div><span>Total Expense</span><strong>{formatAmount(reportTotal)}</strong></div>
+          </div>
+
+          <div className="report-summary-tables">
+            <div className="report-summary-panel">
+              <h3>Date-wise Summary</h3>
+              <div className="report-mini-table-wrap"><table><thead><tr><th>Date</th><th>Vouchers</th><th>Total</th></tr></thead><tbody>{dateWiseSummary.length ? dateWiseSummary.map((item) => <tr key={item.label}><td>{item.label}</td><td>{item.count}</td><td>{formatAmount(item.amount)}</td></tr>) : <tr><td colSpan="3">No data</td></tr>}</tbody></table></div>
+            </div>
+            <div className="report-summary-panel">
+              <h3>Payee-wise Summary</h3>
+              <div className="report-mini-table-wrap"><table><thead><tr><th>Payee</th><th>Vouchers</th><th>Total</th></tr></thead><tbody>{payeeWiseSummary.length ? payeeWiseSummary.map((item) => <tr key={item.label}><td>{item.label}</td><td>{item.count}</td><td>{formatAmount(item.amount)}</td></tr>) : <tr><td colSpan="3">No data</td></tr>}</tbody></table></div>
+            </div>
+          </div>
+
+          <div className="report-details-table">
+            <h3>Filtered Expense Details</h3>
+            <div className="table-wrapper"><table><thead><tr><th>Date</th><th>Payee</th><th>Nature</th><th>Bill No</th><th>Amount</th><th>Status</th></tr></thead><tbody>{reportRows.length ? reportRows.map((item) => <tr key={item._id}><td>{formatDate(item.date)}</td><td>{item.payeeName || "-"}</td><td>{item.natureOfExpense || "-"}</td><td>{item.billNo || "-"}</td><td><strong>{formatAmount(item.amount)}</strong></td><td><span className={statusClass(item.status)}>{item.status || "pending"}</span></td></tr>) : <tr><td colSpan="6" className="report-empty-cell">No expenses match the selected filters.</td></tr>}</tbody></table></div>
+          </div>
+          <p className="report-pdf-note">PDF button opens the print window. Choose “Save as PDF” in your browser to download the PDF file.</p>
+        </section>
+      )}
+
       {/* FORM + SUMMARY */}
 
       {(canCreateExpense || canViewExpenses) && (
@@ -1165,18 +1476,18 @@ export default function Expense() {
                   Nature of Expenses *
                 </label>
 
-                <input
-                  type="text"
+                <select
                   name="natureOfExpense"
-                  value={
-                    form.natureOfExpense
-                  }
-                  onChange={
-                    handleChange
-                  }
-                  placeholder="e.g. Transportation Charges"
+                  value={form.natureOfExpense}
+                  onChange={handleNatureChange}
                   required
-                />
+                >
+                  <option value="">Select Nature of Expense</option>
+                  {natureOptions.map((name) => (
+                    <option key={name} value={name}>{name}</option>
+                  ))}
+                  <option value="__add_new__">+ Add New Nature</option>
+                </select>
 
               </div>
 
@@ -1676,6 +1987,23 @@ export default function Expense() {
         )}
 
       </section>
+      )}
+
+      {/* NEW NATURE CONFIRMATION */}
+      {canCreateExpense && showNaturePrompt && (
+        <div className="modal-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !savingNature) cancelNaturePrompt(); }}>
+          <div className="nature-confirm-modal">
+            <div className="nature-confirm-icon">＋</div>
+            <h2>{naturePromptSource === "scan" ? "New Nature Found in Scan" : "Add New Expense Nature"}</h2>
+            <p>{naturePromptSource === "scan" ? "The scanned Nature does not match any existing dropdown option. Add this name to the Nature list?" : "Enter the new Nature name. It will be saved in the dropdown for future vouchers."}</p>
+            <label htmlFor="new-expense-nature">Nature Name</label>
+            <input id="new-expense-nature" type="text" maxLength={150} value={pendingNatureCandidate} onChange={(event) => setPendingNatureCandidate(event.target.value)} placeholder="e.g. Transportation Charges" autoFocus />
+            <div className="modal-actions">
+              <button type="button" className="secondary-button" onClick={cancelNaturePrompt} disabled={savingNature}>No — Keep Existing List</button>
+              <button type="button" className="primary-button" onClick={saveNewNature} disabled={savingNature || !pendingNatureCandidate.trim()}>{savingNature ? "Adding..." : "Yes — Add to Dropdown"}</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* UPLOAD / SCAN MODAL */}
@@ -2197,6 +2525,51 @@ export default function Expense() {
           margin: 10px 0 0;
           font: 12px/1.5 Consolas, monospace;
         }
+
+        .expense-report-card {
+          background: #ffffff;
+          border: 1px solid #e1e8f0;
+          border-radius: 16px;
+          padding: 22px;
+          margin: 20px 0 24px;
+          box-shadow: 0 6px 18px rgba(15, 23, 42, 0.04);
+        }
+        .report-heading-row { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:18px; }
+        .report-heading-row h2 { margin:0; font-size:20px; font-weight:800; }
+        .report-heading-row p { margin:5px 0 0; color:#667085; font-size:13px; }
+        .report-download-actions { display:flex; flex-wrap:wrap; gap:8px; }
+        .report-excel-button,.report-pdf-button { border:0; border-radius:9px; padding:10px 14px; font-weight:700; cursor:pointer; }
+        .report-excel-button { background:#e8f7ee; color:#166534; }
+        .report-pdf-button { background:#fff0ed; color:#b42318; }
+        .report-excel-button:disabled { opacity:.6; cursor:wait; }
+        .report-filter-grid { display:grid; grid-template-columns:repeat(4,minmax(140px,1fr)) auto; gap:12px; align-items:end; padding:15px; background:#f8fafc; border-radius:12px; }
+        .report-filter-grid .field { display:flex; flex-direction:column; gap:6px; min-width:0; }
+        .report-filter-grid label { font-size:12px; font-weight:700; color:#475467; }
+        .report-filter-grid input,.report-filter-grid select { width:100%; min-height:40px; border:1px solid #d0d5dd; border-radius:8px; padding:8px 10px; background:#fff; color:#172b4d; font:inherit; }
+        .report-filter-reset button { min-height:40px; padding:8px 12px; border:1px solid #d0d5dd; border-radius:8px; background:#fff; cursor:pointer; font-weight:700; }
+        .report-summary-strip { display:flex; gap:14px; margin:16px 0; flex-wrap:wrap; }
+        .report-summary-strip div { min-width:180px; border:1px solid #e4eaf2; border-radius:10px; padding:10px 14px; }
+        .report-summary-strip span { display:block; color:#667085; font-size:12px; }
+        .report-summary-strip strong { display:block; font-size:18px; margin-top:4px; }
+        .report-summary-tables { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+        .report-summary-panel { border:1px solid #e4eaf2; border-radius:12px; padding:14px; min-width:0; }
+        .report-summary-panel h3,.report-details-table h3 { margin:0 0 10px; font-size:14px; font-weight:800; }
+        .report-mini-table-wrap { overflow:auto; max-height:260px; }
+        .report-mini-table-wrap table { width:100%; border-collapse:collapse; font-size:12px; }
+        .report-mini-table-wrap th,.report-mini-table-wrap td { border-bottom:1px solid #edf1f5; padding:8px; text-align:left; white-space:nowrap; }
+        .report-mini-table-wrap th { background:#f8fafc; position:sticky; top:0; }
+        .report-details-table { margin-top:18px; }
+        .report-pdf-note { margin:10px 0 0; color:#667085; font-size:11px; }
+        .report-empty-cell { text-align:center; color:#667085; padding:18px !important; }
+        .nature-confirm-modal { width:min(520px,calc(100vw - 32px)); background:#fff; border-radius:16px; padding:26px; box-shadow:0 24px 70px rgba(15,23,42,.25); }
+        .nature-confirm-icon { width:42px; height:42px; display:grid; place-items:center; border-radius:12px; background:#edf5ff; color:#175cd3; font-size:25px; font-weight:800; margin-bottom:14px; }
+        .nature-confirm-modal h2 { margin:0 0 8px; font-size:19px; }
+        .nature-confirm-modal p { color:#667085; line-height:1.5; margin:0 0 16px; }
+        .nature-confirm-modal label { display:block; margin-bottom:6px; font-size:12px; font-weight:700; }
+        .nature-confirm-modal input { width:100%; border:1px solid #d0d5dd; border-radius:9px; padding:11px 12px; font:inherit; }
+        .nature-confirm-modal .modal-actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:20px; }
+        @media(max-width:900px) { .report-filter-grid { grid-template-columns:repeat(2,minmax(140px,1fr)); } .report-summary-tables { grid-template-columns:1fr; } }
+        @media(max-width:560px) { .expense-report-card { padding:14px; } .report-heading-row { align-items:flex-start; flex-direction:column; } .report-filter-grid { grid-template-columns:1fr; } .report-summary-strip div { flex:1; min-width:140px; } }
 
         .expense-page {
           min-height: 100vh;
