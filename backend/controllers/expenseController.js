@@ -800,6 +800,12 @@ export const updateExpense = async (
         );
     }
 
+    if (Number(expense.paidAmount || 0) + 0.009 >= Number(expense.amount || 0)) {
+      expense.paymentStatus = "completed";
+    } else {
+      expense.paymentStatus = "pending";
+    }
+
     expense.updatedBy =
       req.user._id;
 
@@ -1195,6 +1201,84 @@ export const createExpenseNature = async (req, res) => {
   }
 };
 
+
+/* =========================================================
+   RECORD EXPENSE PAYMENT (supports partial payments)
+========================================================= */
+
+export const recordExpensePayment = async (req, res) => {
+  try {
+    if (!req.user?._id) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+
+    const { id } = req.params;
+    if (!validExpenseId(id)) {
+      return res.status(400).json({ success: false, message: "Invalid expense ID." });
+    }
+
+    const expense = await Expense.findOne({ _id: id, isDeleted: false });
+    if (!expense) {
+      return res.status(404).json({ success: false, message: "Expense not found." });
+    }
+
+    if (!canManageExpense(req, expense)) {
+      return res.status(403).json({ success: false, message: "You do not have permission to record payment for this expense." });
+    }
+
+    const body = req.body || {};
+    const paymentDate = parseDate(body.paymentDate);
+    const parsedPaymentAmount = parseAmount(body.amount);
+    const paymentAmount = parsedPaymentAmount === null ? null : Number(parsedPaymentAmount.toFixed(2));
+    const paymentMode = cleanString(body.paymentMode || "upi", 30).toLowerCase();
+    const allowedModes = ["cash", "bank_transfer", "upi", "cheque", "other"];
+
+    if (!paymentDate) {
+      return res.status(400).json({ success: false, message: "Please enter a valid payment date." });
+    }
+    if (paymentAmount === null) {
+      return res.status(400).json({ success: false, message: "Please enter a valid payment amount." });
+    }
+    if (!allowedModes.includes(paymentMode)) {
+      return res.status(400).json({ success: false, message: "Please select a valid payment mode." });
+    }
+
+    const currentPaid = Number(expense.paidAmount || 0);
+    const dueAmount = Math.max(0, Number((Number(expense.amount || 0) - currentPaid).toFixed(2)));
+    if (dueAmount <= 0.009 || paymentAmount > dueAmount + 0.009) {
+      return res.status(409).json({
+        success: false,
+        message: dueAmount <= 0.009 ? "This expense is already fully paid." : `Payment amount cannot exceed the due amount of ${dueAmount.toFixed(2)}.`,
+      });
+    }
+
+    expense.paymentEntries.push({
+      paymentDate,
+      amount: paymentAmount,
+      paymentMode,
+      reference: cleanString(body.reference, 150),
+      remarks: cleanString(body.remarks, 1000),
+      recordedBy: req.user._id,
+      recordedAt: new Date(),
+    });
+    expense.paidAmount = Number((currentPaid + paymentAmount).toFixed(2));
+    expense.paymentStatus = expense.paidAmount + 0.009 >= Number(expense.amount || 0) ? "completed" : "pending";
+    expense.updatedBy = req.user._id;
+
+    await expense.save();
+
+    return res.status(200).json({
+      success: true,
+      message: expense.paymentStatus === "completed" ? "Payment completed successfully." : "Payment entry saved. Remaining amount is still pending.",
+      expense: safeExpense(expense),
+      dueAmount: Math.max(0, Number(expense.amount || 0) - Number(expense.paidAmount || 0)),
+    });
+  } catch (error) {
+    console.error("RECORD EXPENSE PAYMENT ERROR:", error?.stack || error?.message || error);
+    return res.status(500).json({ success: false, message: "Unable to record expense payment." });
+  }
+};
+
 /* =========================================================
    FILTERED EXPENSE REPORT EXPORT (EXCEL)
 ========================================================= */
@@ -1248,7 +1332,10 @@ export const exportExpenseReportExcel = async (req, res) => {
       "Bill No": item.billNo || "",
       "UPI / GPay No": item.gpayNo || "",
       Description: item.description || "",
-      Status: item.status || "pending",
+      "Approval Status": item.status || "pending",
+      "Payment Status": item.paymentStatus || "pending",
+      "Paid Amount": Number(item.paidAmount || 0),
+      "Due Amount": Math.max(0, Number(item.amount || 0) - Number(item.paidAmount || 0)),
       "Entered By": item.createdBy?.name || item.createdBy?.email || "",
     }));
 
@@ -1272,7 +1359,8 @@ export const exportExpenseReportExcel = async (req, res) => {
     const detailsSheet = XLSX.utils.json_to_sheet(detailRows.length ? detailRows : [{ Message: "No expenses found for the selected filters." }]);
     detailsSheet["!cols"] = [
       { wch: 13 }, { wch: 24 }, { wch: 26 }, { wch: 14 }, { wch: 18 },
-      { wch: 22 }, { wch: 34 }, { wch: 14 }, { wch: 24 },
+      { wch: 22 }, { wch: 34 }, { wch: 16 }, { wch: 16 }, { wch: 16 },
+      { wch: 16 }, { wch: 24 },
     ];
     XLSX.utils.book_append_sheet(workbook, detailsSheet, "Expense Details");
 
