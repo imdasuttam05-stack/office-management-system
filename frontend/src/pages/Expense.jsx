@@ -30,6 +30,11 @@ function canApproveDuplicate() {
   return hasPermission(getStoredUser(), "expense.approve");
 }
 
+function isExpenseAdminUser(user = getStoredUser()) {
+  return Boolean(user?.isMainAdmin) ||
+    String(user?.role || "").trim().toLowerCase() === "admin";
+}
+
 function getAuthHeaders() {
   const token = localStorage.getItem("token");
 
@@ -139,13 +144,18 @@ export default function Expense() {
   const canDeleteExpense = hasPermission(currentUser, "expense.delete");
   const canApproveExpense = hasPermission(currentUser, "expense.approve");
   const canRejectExpense = hasPermission(currentUser, "expense.reject");
+  const isAdmin = isExpenseAdminUser(currentUser);
 
   const [form, setForm] = useState(initialForm);
+  const [editingExpense, setEditingExpense] = useState(null);
+  const [editExpenseForm, setEditExpenseForm] = useState(null);
+  const [savingExpenseEdit, setSavingExpenseEdit] = useState(false);
 
   const [expenses, setExpenses] = useState([]);
   const [natureOptions, setNatureOptions] = useState([]);
   const [showNaturePrompt, setShowNaturePrompt] = useState(false);
   const [pendingNatureCandidate, setPendingNatureCandidate] = useState("");
+  const [pendingNatureMatch, setPendingNatureMatch] = useState("");
   const [naturePromptSource, setNaturePromptSource] = useState("manual");
   const [savingNature, setSavingNature] = useState(false);
   const [reportFilters, setReportFilters] = useState({
@@ -262,7 +272,12 @@ export default function Expense() {
   function handleNatureChange(event) {
     const value = event.target.value;
     if (value === "__add_new__") {
+      if (!isAdmin) {
+        setError("Only an Admin can add a new Nature of Payment.");
+        return;
+      }
       setPendingNatureCandidate("");
+      setPendingNatureMatch("");
       setNaturePromptSource("manual");
       setShowNaturePrompt(true);
       return;
@@ -275,12 +290,33 @@ export default function Expense() {
   function cancelNaturePrompt() {
     setShowNaturePrompt(false);
     setPendingNatureCandidate("");
+    setPendingNatureMatch("");
     if (naturePromptSource === "scan") {
-      setMessage("The scanned Nature was not added. Please select an existing Nature from the dropdown.");
+      // Do not silently keep an unconfirmed OCR suggestion in the voucher.
+      setForm((previous) => ({ ...previous, natureOfExpense: "" }));
+      setMessage("Nature scan review was cancelled. Please select a Nature from the dropdown before saving.");
     }
   }
 
+  function useSelectedNature() {
+    const selected = String(pendingNatureMatch || "").trim();
+    if (!selected) {
+      setError("Please select an existing Nature from the dropdown.");
+      return;
+    }
+    setForm((previous) => ({ ...previous, natureOfExpense: selected }));
+    setShowNaturePrompt(false);
+    setPendingNatureCandidate("");
+    setPendingNatureMatch("");
+    setError("");
+    setMessage(`Nature of Payment selected: ${selected}. Please verify the voucher before saving.`);
+  }
+
   async function saveNewNature() {
+    if (!isAdmin) {
+      setError("Only an Admin can add a new Nature of Payment.");
+      return;
+    }
     const name = String(pendingNatureCandidate || "").trim();
     if (!name) {
       setError("Please enter the new Nature name.");
@@ -304,6 +340,7 @@ export default function Expense() {
       setForm((previous) => ({ ...previous, natureOfExpense: savedName }));
       setShowNaturePrompt(false);
       setPendingNatureCandidate("");
+      setPendingNatureMatch("");
       setMessage(`Nature “${savedName}” added to the dropdown and selected.`);
     } catch (err) {
       setError(err.message || "Unable to add Nature.");
@@ -670,8 +707,9 @@ export default function Expense() {
         return next;
       });
 
-      if (scannedNature && !matchedNature) {
+      if (scannedNature) {
         setPendingNatureCandidate(scannedNature);
+        setPendingNatureMatch(matchedNature || "");
         setNaturePromptSource("scan");
         setShowNaturePrompt(true);
       }
@@ -687,8 +725,8 @@ export default function Expense() {
         const confidenceText = data.confidence != null
           ? ` (${Number(data.confidence).toFixed(0)}% confidence)`
           : "";
-        const natureNote = scannedNature && !matchedNature
-          ? ` The scanned Nature “${scannedNature}” is not in the dropdown; confirm whether to add it.`
+        const natureNote = scannedNature
+          ? ` Confirm the scanned Nature in the review box before saving.`
           : "";
         setMessage(
           `Filled ${detectedNames.length} of 7 expense fields${confidenceText}: ${detectedLabels}. Please verify all values before saving.${natureNote}${engineText}${warningText}`
@@ -870,6 +908,75 @@ export default function Expense() {
       await saveExpense(true);
     } finally {
       setSavingAnyway(false);
+    }
+  }
+
+  /* =========================================================
+     ADMIN EDIT EXISTING EXPENSE
+  ========================================================= */
+
+  function openEditExpense(expense) {
+    if (!isAdmin) {
+      setError("Only an Admin can edit saved expense details.");
+      return;
+    }
+    const dateValue = expense?.date ? new Date(expense.date) : new Date();
+    setEditingExpense(expense);
+    setEditExpenseForm({
+      date: Number.isNaN(dateValue.getTime()) ? getToday() : dateValue.toISOString().slice(0, 10),
+      natureOfExpense: String(expense?.natureOfExpense || ""),
+      amount: String(expense?.amount ?? ""),
+      payeeName: String(expense?.payeeName || ""),
+      gpayNo: String(expense?.gpayNo || ""),
+      billNo: String(expense?.billNo || ""),
+      description: String(expense?.description || ""),
+    });
+    setError("");
+    setMessage("");
+  }
+
+  function closeEditExpense() {
+    if (savingExpenseEdit) return;
+    setEditingExpense(null);
+    setEditExpenseForm(null);
+  }
+
+  function handleEditExpenseChange(event) {
+    const { name, value } = event.target;
+    setEditExpenseForm((previous) => ({ ...previous, [name]: value }));
+  }
+
+  async function saveExpenseEdit(event) {
+    event.preventDefault();
+    if (!isAdmin || !editingExpense || !editExpenseForm) return;
+    if (!editExpenseForm.date || !editExpenseForm.natureOfExpense.trim() ||
+        !editExpenseForm.payeeName.trim() || Number(editExpenseForm.amount) <= 0) {
+      setError("Please enter Date, Nature of Payment, Payee Name and a valid Amount.");
+      return;
+    }
+    try {
+      setSavingExpenseEdit(true);
+      setError("");
+      const response = await fetch(`${API_URL}/api/expenses/${editingExpense._id}`, {
+        method: "PUT",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          ...editExpenseForm,
+          amount: Number(editExpenseForm.amount),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.message || "Unable to update expense.");
+      }
+      setMessage("Expense details updated successfully by Admin.");
+      setEditingExpense(null);
+      setEditExpenseForm(null);
+      await loadExpenses();
+    } catch (err) {
+      setError(err.message || "Unable to update expense.");
+    } finally {
+      setSavingExpenseEdit(false);
     }
   }
 
@@ -1482,11 +1589,11 @@ export default function Expense() {
                   onChange={handleNatureChange}
                   required
                 >
-                  <option value="">Select Nature of Expense</option>
+                  <option value="">Select Nature of Payment</option>
                   {natureOptions.map((name) => (
                     <option key={name} value={name}>{name}</option>
                   ))}
-                  <option value="__add_new__">+ Add New Nature</option>
+                  {isAdmin && <option value="__add_new__">+ Add New Nature (Admin)</option>}
                 </select>
 
               </div>
@@ -1927,6 +2034,16 @@ export default function Expense() {
 
                         <div className="action-buttons">
 
+                          {isAdmin && (
+                            <button
+                              className="secondary-button"
+                              type="button"
+                              onClick={() => openEditExpense(expense)}
+                            >
+                              Edit
+                            </button>
+                          )}
+
                           {expense.status === "pending" && canApproveExpense && (
                               <button
                                 className="approve-button"
@@ -1989,20 +2106,70 @@ export default function Expense() {
       </section>
       )}
 
-      {/* NEW NATURE CONFIRMATION */}
+      {/* SCANNED NATURE REVIEW / ADMIN-ONLY MASTER ADD */}
       {canCreateExpense && showNaturePrompt && (
         <div className="modal-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !savingNature) cancelNaturePrompt(); }}>
           <div className="nature-confirm-modal">
-            <div className="nature-confirm-icon">＋</div>
-            <h2>{naturePromptSource === "scan" ? "New Nature Found in Scan" : "Add New Expense Nature"}</h2>
-            <p>{naturePromptSource === "scan" ? "The scanned Nature does not match any existing dropdown option. Add this name to the Nature list?" : "Enter the new Nature name. It will be saved in the dropdown for future vouchers."}</p>
-            <label htmlFor="new-expense-nature">Nature Name</label>
-            <input id="new-expense-nature" type="text" maxLength={150} value={pendingNatureCandidate} onChange={(event) => setPendingNatureCandidate(event.target.value)} placeholder="e.g. Transportation Charges" autoFocus />
+            <div className="nature-confirm-icon">{naturePromptSource === "scan" ? "✓" : "＋"}</div>
+            <h2>{naturePromptSource === "scan" ? "Confirm Scanned Nature of Payment" : "Add New Nature of Payment"}</h2>
+            {naturePromptSource === "scan" ? (
+              <>
+                <p>The scan found this Nature. Confirm the matching dropdown name, or choose another existing name. Only Admin can add a new Nature.</p>
+                <div className="scan-nature-value"><strong>Scanned text:</strong> {pendingNatureCandidate || "Not detected"}</div>
+                {pendingNatureMatch && <p className="scan-nature-match">Suggested match: <strong>{pendingNatureMatch}</strong></p>}
+                <label htmlFor="scanned-nature-choice">Use this dropdown Nature</label>
+                <select id="scanned-nature-choice" value={pendingNatureMatch} onChange={(event) => setPendingNatureMatch(event.target.value)}>
+                  <option value="">Choose an existing Nature</option>
+                  {natureOptions.map((name) => <option key={name} value={name}>{name}</option>)}
+                </select>
+                {isAdmin && (
+                  <div className="admin-nature-add">
+                    <label htmlFor="new-expense-nature">Or add as a new dropdown name (Admin only)</label>
+                    <input id="new-expense-nature" type="text" maxLength={150} value={pendingNatureCandidate} onChange={(event) => setPendingNatureCandidate(event.target.value)} placeholder="e.g. Transportation Charges" />
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <p>Enter a new Nature name. Only Admin can save new names to the dropdown.</p>
+                <label htmlFor="new-expense-nature">Nature Name</label>
+                <input id="new-expense-nature" type="text" maxLength={150} value={pendingNatureCandidate} onChange={(event) => setPendingNatureCandidate(event.target.value)} placeholder="e.g. Transportation Charges" autoFocus />
+              </>
+            )}
             <div className="modal-actions">
-              <button type="button" className="secondary-button" onClick={cancelNaturePrompt} disabled={savingNature}>No — Keep Existing List</button>
-              <button type="button" className="primary-button" onClick={saveNewNature} disabled={savingNature || !pendingNatureCandidate.trim()}>{savingNature ? "Adding..." : "Yes — Add to Dropdown"}</button>
+              <button type="button" className="secondary-button" onClick={cancelNaturePrompt} disabled={savingNature}>Cancel</button>
+              {naturePromptSource === "scan" && (
+                <button type="button" className="secondary-button" onClick={useSelectedNature} disabled={!pendingNatureMatch || savingNature}>Use Selected Nature</button>
+              )}
+              {isAdmin && (
+                <button type="button" className="primary-button" onClick={saveNewNature} disabled={savingNature || !pendingNatureCandidate.trim()}>{savingNature ? "Adding..." : "Add New Nature"}</button>
+              )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ADMIN EDIT EXPENSE MODAL */}
+      {isAdmin && editingExpense && editExpenseForm && (
+        <div className="modal-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) closeEditExpense(); }}>
+          <form className="nature-confirm-modal expense-edit-modal" onSubmit={saveExpenseEdit}>
+            <div className="nature-confirm-icon">✎</div>
+            <h2>Edit Expense (Admin)</h2>
+            <p>Admin can correct the saved voucher, including approved or rejected entries.</p>
+            <div className="expense-edit-grid">
+              <div><label htmlFor="edit-expense-date">Date</label><input id="edit-expense-date" name="date" type="date" value={editExpenseForm.date} onChange={handleEditExpenseChange} required /></div>
+              <div><label htmlFor="edit-expense-amount">Amount (₹)</label><input id="edit-expense-amount" name="amount" type="number" min="0.01" step="0.01" value={editExpenseForm.amount} onChange={handleEditExpenseChange} required /></div>
+              <div className="full-width"><label htmlFor="edit-expense-nature">Nature of Payment</label><select id="edit-expense-nature" name="natureOfExpense" value={editExpenseForm.natureOfExpense} onChange={handleEditExpenseChange} required><option value="">Select Nature</option>{natureOptions.map((name) => <option key={name} value={name}>{name}</option>)}{!natureOptions.includes(editExpenseForm.natureOfExpense) && editExpenseForm.natureOfExpense && <option value={editExpenseForm.natureOfExpense}>{editExpenseForm.natureOfExpense}</option>}</select></div>
+              <div className="full-width"><label htmlFor="edit-expense-payee">Payee Name</label><input id="edit-expense-payee" name="payeeName" type="text" maxLength="150" value={editExpenseForm.payeeName} onChange={handleEditExpenseChange} required /></div>
+              <div><label htmlFor="edit-expense-gpay">G-Pay / UPI No</label><input id="edit-expense-gpay" name="gpayNo" type="text" maxLength="120" value={editExpenseForm.gpayNo} onChange={handleEditExpenseChange} /></div>
+              <div><label htmlFor="edit-expense-bill">Bill No</label><input id="edit-expense-bill" name="billNo" type="text" maxLength="120" value={editExpenseForm.billNo} onChange={handleEditExpenseChange} /></div>
+              <div className="full-width"><label htmlFor="edit-expense-description">Description / Remark</label><textarea id="edit-expense-description" name="description" value={editExpenseForm.description} onChange={handleEditExpenseChange} maxLength="2000" rows="3" /></div>
+            </div>
+            <div className="modal-actions">
+              <button type="button" className="secondary-button" onClick={closeEditExpense} disabled={savingExpenseEdit}>Cancel</button>
+              <button type="submit" className="primary-button" disabled={savingExpenseEdit}>{savingExpenseEdit ? "Saving..." : "Save Changes"}</button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -2566,8 +2733,18 @@ export default function Expense() {
         .nature-confirm-modal h2 { margin:0 0 8px; font-size:19px; }
         .nature-confirm-modal p { color:#667085; line-height:1.5; margin:0 0 16px; }
         .nature-confirm-modal label { display:block; margin-bottom:6px; font-size:12px; font-weight:700; }
-        .nature-confirm-modal input { width:100%; border:1px solid #d0d5dd; border-radius:9px; padding:11px 12px; font:inherit; }
+        .nature-confirm-modal input,.nature-confirm-modal select,.nature-confirm-modal textarea { width:100%; border:1px solid #d0d5dd; border-radius:9px; padding:11px 12px; font:inherit; background:#fff; color:#172b4d; }
+        .nature-confirm-modal select,.nature-confirm-modal textarea { margin-bottom:14px; }
         .nature-confirm-modal .modal-actions { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-top:20px; }
+        .scan-nature-value { padding:10px 12px; margin:8px 0 12px; border-radius:9px; background:#f8fafc; color:#344054; overflow-wrap:anywhere; }
+        .scan-nature-match { padding:9px 12px; border-left:3px solid #175cd3; background:#eff6ff; border-radius:6px; }
+        .admin-nature-add { margin-top:14px; padding-top:14px; border-top:1px solid #eaecf0; }
+        .expense-edit-modal { width:min(680px,calc(100vw - 32px)); max-height:92vh; overflow:auto; }
+        .expense-edit-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+        .expense-edit-grid > div { min-width:0; }
+        .expense-edit-grid .full-width { grid-column:1 / -1; }
+        .expense-edit-grid input,.expense-edit-grid select,.expense-edit-grid textarea { margin:0; }
+        @media(max-width:560px) { .expense-edit-grid { grid-template-columns:1fr; } .expense-edit-grid .full-width { grid-column:auto; } }
         @media(max-width:900px) { .report-filter-grid { grid-template-columns:repeat(2,minmax(140px,1fr)); } .report-summary-tables { grid-template-columns:1fr; } }
         @media(max-width:560px) { .expense-report-card { padding:14px; } .report-heading-row { align-items:flex-start; flex-direction:column; } .report-filter-grid { grid-template-columns:1fr; } .report-summary-strip div { flex:1; min-width:140px; } }
 

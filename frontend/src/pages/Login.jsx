@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import axios from "axios";
 import { useNavigate } from "react-router-dom";
+import { markSessionActivity } from "../lib/sessionManager.js";
 
 const API_URL = import.meta.env.VITE_API_URL || "https://office-management-system-ikx8.onrender.com";
 
@@ -24,6 +25,8 @@ export default function Login() {
   const saveSession = (data) => {
     localStorage.setItem("token", data.token);
     localStorage.setItem("user", JSON.stringify(data.user));
+    localStorage.setItem("lastActivityAt", String(Date.now()));
+    markSessionActivity(true);
   };
 
   const login = async (event) => {

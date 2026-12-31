@@ -8,7 +8,7 @@ const API_URL = (
   .replace(/^=+/, "")
   .replace(/\/+$/, "");
 
-const IDLE_TIMEOUT_MS = 60 * 60 * 1000;
+const IDLE_TIMEOUT_MS = 30 * 24 * 60 * 60 * 1000;
 const ACTIVITY_THROTTLE_MS = 30 * 1000;
 const SESSION_CHECK_MS = 30 * 1000;
 
@@ -114,9 +114,17 @@ async function refreshAccessToken() {
       markSessionActivity(true);
       return true;
     })
-    .catch(() => {
-      clearSession();
-      redirectToLogin();
+    .catch((error) => {
+      const status = error?.response?.status;
+      if (status === 401 || status === 403 || status === 423) {
+        // Invalid/expired refresh credential, disabled account, or lockout:
+        // end the local session. Transient network/5xx failures should not
+        // erase a valid session or force an unnecessary login.
+        clearSession();
+        redirectToLogin();
+      } else {
+        console.warn("Access-token refresh temporarily failed; retaining the current session.", error?.message || error);
+      }
       return false;
     })
     .finally(() => {
@@ -262,7 +270,17 @@ function installFetchInterceptor() {
     }
 
     const refreshed = await refreshAccessToken();
-    if (!refreshed) return response;
+    if (!refreshed) {
+      // Do not send the original 401 back to page code that may clear local
+      // storage on every 401; a transient refresh outage is not a logout.
+      if (localStorage.getItem("token") && hasSession()) {
+        return new Response(
+          JSON.stringify({ success: false, message: "Session refresh is temporarily unavailable. Please retry the action." }),
+          { status: 503, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return response;
+    }
 
     const retryHeaders = new Headers(retryRequest.headers);
     const refreshedToken = localStorage.getItem("token");
@@ -282,6 +300,7 @@ function installActivityListeners() {
     "scroll",
     "touchstart",
     "pointerdown",
+    "focus",
   ];
 
   const handler = () => {
@@ -295,6 +314,13 @@ function installActivityListeners() {
       { passive: true }
     );
   });
+
+  // Reopening a background tab should count as activity rather than causing
+  // a stale idle timestamp to survive after the user returns.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) markSessionActivity(true);
+  });
+  window.addEventListener("pageshow", () => markSessionActivity(true));
 
   window.addEventListener("storage", (event) => {
     if (event.key === "lastActivityAt") {
@@ -351,5 +377,5 @@ export function startSessionManager() {
   }
 }
 
-export const SESSION_IDLE_TIMEOUT_MINUTES = 60;
+export const SESSION_IDLE_TIMEOUT_MINUTES = 30 * 24 * 60;
 export const SESSION_IDLE_TIMEOUT_MS = IDLE_TIMEOUT_MS;
