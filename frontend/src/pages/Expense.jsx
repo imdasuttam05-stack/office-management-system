@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { hasPermission } from "../lib/permissions.js";
 
 /* =========================================================
@@ -138,6 +139,7 @@ function escapeHtml(value) {
 ========================================================= */
 
 export default function Expense() {
+  const navigate = useNavigate();
   const currentUser = getStoredUser();
   const canViewExpenses = hasPermission(currentUser, "expense.view");
   const canCreateExpense = hasPermission(currentUser, "expense.create");
@@ -145,6 +147,7 @@ export default function Expense() {
   const canApproveExpense = hasPermission(currentUser, "expense.approve");
   const canRejectExpense = hasPermission(currentUser, "expense.reject");
   const isAdmin = isExpenseAdminUser(currentUser);
+  const [activeExpenseTab, setActiveExpenseTab] = useState(canViewExpenses ? "report" : "new");
 
   const [form, setForm] = useState(initialForm);
   const [editingExpense, setEditingExpense] = useState(null);
@@ -1323,22 +1326,11 @@ export default function Expense() {
           </h1>
 
           <p>
-            Create and manage
-            office expenses
+            Expense management · Reports · Voucher entry
           </p>
         </div>
 
         <div className="header-actions">
-
-          {canCreateExpense && (
-            <button
-              className="upload-button"
-              type="button"
-              onClick={openUploadModal}
-            >
-              📎 Upload / Scan Bill
-            </button>
-          )}
 
           {canViewExpenses && (
             <button
@@ -1351,9 +1343,36 @@ export default function Expense() {
             </button>
           )}
 
+          <button
+            className="expense-dashboard-button"
+            type="button"
+            onClick={() => navigate("/dashboard")}
+          >
+            ← Back to Dashboard
+          </button>
+
         </div>
 
       </div>
+
+      {/* EXPENSE WORKSPACE TABS */}
+      <nav className="expense-tabs" aria-label="Expense sections">
+        {canViewExpenses && (
+          <button type="button" className={activeExpenseTab === "report" ? "active" : ""} onClick={() => setActiveExpenseTab("report")} aria-current={activeExpenseTab === "report" ? "page" : undefined}>
+            <span className="expense-tab-icon">▤</span> Expense Report
+          </button>
+        )}
+        {canCreateExpense && (
+          <button type="button" className={activeExpenseTab === "new" ? "active" : ""} onClick={() => setActiveExpenseTab("new")} aria-current={activeExpenseTab === "new" ? "page" : undefined}>
+            <span className="expense-tab-icon">＋</span> New Expense
+          </button>
+        )}
+        {canViewExpenses && (
+          <button type="button" className={activeExpenseTab === "existing" ? "active" : ""} onClick={() => setActiveExpenseTab("existing")} aria-current={activeExpenseTab === "existing" ? "page" : undefined}>
+            <span className="expense-tab-icon">▣</span> Existing Expenses
+          </button>
+        )}
+      </nav>
 
       {/* ALERT */}
 
@@ -1384,7 +1403,7 @@ export default function Expense() {
 
       {/* SUMMARY */}
 
-      {canViewExpenses && (
+      {canViewExpenses && activeExpenseTab === "report" && (
       <div className="top-summary-grid">
 
         <div className="top-summary-card">
@@ -1457,7 +1476,7 @@ export default function Expense() {
       )}
 
       {/* DATE / PAYEE / NATURE EXPENSE REPORT */}
-      {canViewExpenses && (
+      {canViewExpenses && activeExpenseTab === "report" && (
         <section className="expense-report-card">
           <div className="report-heading-row">
             <div>
@@ -1508,7 +1527,7 @@ export default function Expense() {
 
       {/* FORM + SUMMARY */}
 
-      {(canCreateExpense || canViewExpenses) && (
+      {activeExpenseTab === "new" && (canCreateExpense || canViewExpenses) && (
       <div className="expense-grid">
 
         {/* FORM */}
@@ -1863,7 +1882,7 @@ export default function Expense() {
 
       {/* EXISTING EXPENSES */}
 
-      {canViewExpenses && (
+      {canViewExpenses && activeExpenseTab === "existing" && (
       <section className="expense-card existing-card">
 
         <div className="existing-header">
@@ -3800,6 +3819,69 @@ export default function Expense() {
             width: 100%;
           }
 
+        }
+
+        /* Accounts Sales / Purchase / Production visual theme */
+        .expense-page {
+          min-height:100vh; padding:22px 26px 30px; background:#f2f6f8; color:#152a3a;
+          font-family:"Segoe UI",Arial,sans-serif;
+        }
+        .expense-page .expense-header {
+          margin:-22px -26px 0; padding:17px 26px; background:#123c55; color:#fff;
+          border-bottom:1px solid #0d3044; box-shadow:none;
+        }
+        .expense-page .expense-header h1 { color:#fff; font-size:22px; letter-spacing:.1px; }
+        .expense-page .expense-header p { color:#c8d9e2; font-size:12px; }
+        .expense-page .header-actions { gap:8px; }
+        .expense-page .expense-dashboard-button,.expense-page .refresh-button {
+          min-height:36px; padding:8px 13px; border:1px solid #668397; border-radius:3px;
+          background:transparent; color:#fff; font:700 12px "Segoe UI",Arial,sans-serif; cursor:pointer;
+        }
+        .expense-page .expense-dashboard-button:hover,.expense-page .refresh-button:hover { background:#1d526d; }
+        .expense-tabs {
+          display:flex; align-items:stretch; gap:4px; overflow-x:auto; white-space:nowrap;
+          margin:0 -26px 18px; padding:9px 26px; background:#e5eff4;
+          border-bottom:1px solid #d0dfe6;
+        }
+        .expense-tabs button {
+          display:inline-flex; align-items:center; gap:8px; min-width:170px; min-height:42px;
+          padding:10px 15px; border:1px solid transparent; border-radius:2px;
+          border-bottom:3px solid transparent; background:transparent; color:#1a3446;
+          font:700 12px "Segoe UI",Arial,sans-serif; text-align:left; cursor:pointer;
+        }
+        .expense-tabs button:hover { background:#d6e7ef; border-color:#9bbbc8; }
+        .expense-tabs button.active { background:#f4c648; border-color:#e3b53d; border-bottom-color:#d19a17; color:#183348; }
+        .expense-tab-icon { display:inline-grid; place-items:center; width:23px; height:23px;
+          background:#d4e4eb; color:#27786e; font-size:15px; font-weight:900; }
+        .expense-tabs button.active .expense-tab-icon { background:#fff1bd; color:#71560d; }
+        .expense-page .expense-report-card,.expense-page .expense-card {
+          border:1px solid #d7e1e6; border-radius:4px; background:#fff; box-shadow:none;
+        }
+        .expense-page .expense-card { padding:20px; }
+        .expense-page .report-heading-row h2,.expense-page .card-title h2,.expense-page .existing-header h2 { color:#17374c; }
+        .expense-page .report-filter-grid { background:#f5f9fa; border:1px solid #d7e4e8; border-radius:3px; }
+        .expense-page .report-summary-panel,.expense-page .report-summary-strip div { border-color:#d7e1e6; border-radius:3px; }
+        .expense-page .report-summary-panel h3 { color:#27786e; }
+        .expense-page .report-excel-button { background:#e9f5f1; color:#27786e; border:1px solid #cde4dc; border-radius:3px; }
+        .expense-page .report-pdf-button { background:#fff6df; color:#71560d; border:1px solid #f0dfae; border-radius:3px; }
+        .expense-page .primary-button,.expense-page .approve-button,.expense-page .empty-action {
+          background:#27786e; border-color:#27786e; color:#fff; border-radius:3px; box-shadow:none;
+        }
+        .expense-page .primary-button:hover,.expense-page .approve-button:hover,.expense-page .empty-action:hover { background:#21685f; }
+        .expense-page .form-grid input,.expense-page .form-grid select,.expense-page .form-grid textarea,
+        .expense-page .report-filter-grid input,.expense-page .report-filter-grid select {
+          border-radius:3px; border-color:#cbd8df; color:#203c4e;
+        }
+        .expense-page .table-wrapper table th,.expense-page .report-mini-table-wrap th {
+          background:#f1f6f8; color:#526a77; border-color:#dfe7eb;
+        }
+        .expense-page .table-wrapper table td { border-color:#edf1f3; color:#2f4654; }
+        .expense-page .table-wrapper table tbody tr:hover { background:#f3f8fa; }
+        @media(max-width:700px) {
+          .expense-page { padding:14px; }
+          .expense-page .expense-header { margin:-14px -14px 0; padding:13px 14px; align-items:flex-start; }
+          .expense-tabs { margin:0 -14px 14px; padding:8px 14px; }
+          .expense-tabs button { min-width:150px; padding:9px 11px; }
         }
 
       `}</style>
