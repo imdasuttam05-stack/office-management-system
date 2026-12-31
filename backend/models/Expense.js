@@ -57,6 +57,31 @@ const expenseSchema = new mongoose.Schema(
       index: true,
     },
 
+    // Payment is tracked separately from the approval workflow.
+    paymentStatus: {
+      type: String,
+      enum: ["pending", "completed"],
+      default: "pending",
+      index: true,
+    },
+
+    paidAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 1000000000,
+    },
+
+    paymentEntries: [{
+      paymentDate: { type: Date, required: true },
+      amount: { type: Number, required: true, min: 0.01 },
+      paymentMode: { type: String, enum: ["cash", "bank_transfer", "upi", "cheque", "other"], default: "upi" },
+      reference: { type: String, trim: true, default: "", maxlength: 150 },
+      remarks: { type: String, trim: true, default: "", maxlength: 1000 },
+      recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      recordedAt: { type: Date, default: Date.now },
+    }],
+
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
