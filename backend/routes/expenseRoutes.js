@@ -11,6 +11,7 @@ import {
   getExpenseNatures,
   createExpenseNature,
   exportExpenseReportExcel,
+  recordExpensePayment,
 } from "../controllers/expenseController.js";
 
 import auth from "../middleware/auth.js";
@@ -79,6 +80,13 @@ router.delete(
   "/:id",
   requirePermission("expense.delete"),
   deleteExpense
+);
+
+
+router.patch(
+  "/:id/payment",
+  requirePermission("expense.payment", "expense.approve"),
+  recordExpensePayment
 );
 
 router.patch(
