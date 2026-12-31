@@ -1,0 +1,44 @@
+.company-book-import{display:flex;flex-direction:column;gap:16px;color:#203846;font-family:"Segoe UI",Arial,sans-serif}
+.cbi-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:4px 0}
+.cbi-kicker{font-size:10px;font-weight:800;letter-spacing:1.1px;color:#557180}
+.cbi-heading h2{margin:5px 0 4px;font-size:22px;color:#17364a}
+.cbi-heading p,.cbi-section-title p{margin:0;color:#657b87;font-size:12px}
+.cbi-shortcut{padding:9px 12px;background:#edf4f7;border:1px solid #d9e5eb;border-radius:6px;color:#365767;font-size:12px;font-weight:700}
+.cbi-alert{padding:11px 13px;border-radius:6px;font-size:13px;line-height:1.45}
+.cbi-error{background:#fff1f0;border:1px solid #f2c8c4;color:#9f2d25}
+.cbi-success{background:#effaf3;border:1px solid #c9e8d3;color:#24663d}
+.cbi-upload-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.cbi-card{background:#fff;border:1px solid #dce6eb;border-radius:7px;padding:15px;min-width:0}
+.cbi-card>label{display:block;margin-bottom:8px;font-size:12px;font-weight:800;color:#294656}
+.cbi-card input[type=file],.cbi-card select,.cbi-map-row select,.cbi-create-ledger input,.cbi-create-ledger select{width:100%;min-height:38px;border:1px solid #cbd8df;border-radius:5px;background:#fff;color:#263e4a;padding:7px 9px;font:inherit;font-size:13px}
+.cbi-card small{display:block;margin-top:7px;color:#738792;font-size:11px;line-height:1.45}
+.cbi-primary,.cbi-secondary{border:1px solid #174a63;border-radius:5px;padding:9px 13px;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap}
+.cbi-primary{background:#174a63;color:#fff}
+.cbi-primary:disabled{opacity:.45;cursor:not-allowed}
+.cbi-secondary{background:#fff;color:#174a63;border-color:#b8ccd7}
+.cbi-upload-grid .cbi-primary{margin-top:11px}
+.cbi-note{margin-top:11px;padding:9px 10px;background:#f4f8fa;border-left:3px solid #78a3b8;color:#4d6877;font-size:11px;line-height:1.45}
+.cbi-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.cbi-stats>div{display:flex;flex-direction:column;gap:5px;padding:12px;background:#f8fbfc;border:1px solid #dce6eb;border-radius:6px}
+.cbi-stats span{font-size:10px;font-weight:800;color:#6c828d;text-transform:uppercase;letter-spacing:.4px}
+.cbi-stats strong{font-size:17px;color:#183d51;font-variant-numeric:tabular-nums}
+.cbi-section-title{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:12px}
+.cbi-section-title h3{margin:0 0 4px;font-size:15px;color:#1a4054}
+.cbi-warning-count{padding:5px 8px;border-radius:4px;background:#fff4e5;color:#955b0b;font-size:11px;font-weight:800;white-space:nowrap}
+.cbi-modal-backdrop{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(13,31,42,.62);backdrop-filter:blur(2px)}
+.cbi-mapping-card{width:min(960px,100%);max-height:88vh;overflow:auto;box-shadow:0 22px 70px rgba(5,22,32,.28)}
+.cbi-map-row{display:grid;grid-template-columns:minmax(180px,1fr) minmax(220px,1.2fr) auto;align-items:center;gap:10px;padding:11px 0;border-top:1px solid #edf1f3}
+.cbi-source-name{display:flex;flex-direction:column;gap:3px;min-width:0}
+.cbi-source-name strong{font-size:13px;overflow-wrap:anywhere;color:#253f4d}
+.cbi-source-name small{margin:0;font-size:10px}
+.cbi-create-ledger{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr auto;gap:8px;padding:9px;background:#f6f9fa;border-radius:5px}
+.cbi-table-wrap{width:100%;overflow:auto}
+.cbi-table{width:100%;border-collapse:collapse;min-width:900px;font-size:12px}
+.cbi-table th{text-align:left;padding:10px 9px;background:#f1f6f8;color:#58717e;border-bottom:1px solid #dce6eb;font-size:10px;white-space:nowrap}
+.cbi-table td{padding:9px;border-bottom:1px solid #edf1f3;color:#344c58;vertical-align:top}
+.cbi-table td:nth-child(3){min-width:210px;max-width:300px;white-space:normal;overflow-wrap:anywhere}
+.cbi-number{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.cbi-match-ok,.cbi-match-pending{font-size:10px;font-weight:800;white-space:nowrap}
+.cbi-match-ok{color:#247044}.cbi-match-pending{color:#a76512}
+.cbi-footer-note{color:#738792;font-size:11px;line-height:1.5}
+@media(max-width:820px){.cbi-upload-grid{grid-template-columns:1fr}.cbi-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.cbi-heading{flex-direction:column}.cbi-map-row{grid-template-columns:1fr}.cbi-create-ledger{grid-template-columns:1fr}.cbi-section-title{align-items:flex-start;flex-direction:column}}
