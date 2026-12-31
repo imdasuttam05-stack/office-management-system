@@ -67,6 +67,13 @@ const userSchema = new mongoose.Schema(
       default: [],
     },
 
+    // Distinguishes an intentionally empty custom permission list from
+    // legacy users who should continue using their role defaults.
+    permissionsCustomized: {
+      type: Boolean,
+      default: false,
+    },
+
     // Optional data-scope fields for the later ERP modules.
     companyId: {
       type: objectId,

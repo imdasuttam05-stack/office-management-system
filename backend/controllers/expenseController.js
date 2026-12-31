@@ -18,22 +18,26 @@ function escapeRegex(value) {
   );
 }
 
-function isAdminOrManager(user) {
-  return Boolean(user?.isMainAdmin) || ["Admin", "Manager"].includes(user?.role);
+function hasPermission(req, permission) {
+  return Boolean(req.user?.isMainAdmin) ||
+    req.permissions?.includes("*") ||
+    req.permissions?.includes(permission);
 }
 
-function canSeeAllExpenses(user) {
-  return isAdminOrManager(user);
+function canSeeAllExpenses(req) {
+  // Seeing the Expense module does not automatically expose every employee's
+  // vouchers. Only the separate viewAll permission grants the full register.
+  return hasPermission(req, "expense.viewAll");
 }
 
-function canManageExpense(user, expense) {
-  if (isAdminOrManager(user)) {
+function canManageExpense(req, expense) {
+  if (canSeeAllExpenses(req)) {
     return true;
   }
 
   return (
-    String(expense.createdBy) ===
-    String(user?._id)
+    String(expense.createdBy?._id || expense.createdBy) ===
+    String(req.user?._id)
   );
 }
 
@@ -268,10 +272,14 @@ export const createExpense = async (
       date: { $gte: dateWindowStart, $lte: dateWindowEnd },
     };
     const duplicateConditions = [nearDateCondition, ...exactReferenceConditions];
-    const duplicate = await Expense.findOne({
+    const duplicateFilter = {
       isDeleted: false,
       $or: duplicateConditions,
-    })
+    };
+    if (!canSeeAllExpenses(req)) {
+      duplicateFilter.createdBy = req.user._id;
+    }
+    const duplicate = await Expense.findOne(duplicateFilter)
       .sort({ createdAt: -1 })
       .lean();
 
@@ -282,9 +290,7 @@ export const createExpense = async (
 
     const isOverride =
       Boolean(forceSave) &&
-      isAdminOrManager(
-        req.user
-      );
+      hasPermission(req, "expense.approve");
 
     if (
       duplicate &&
@@ -449,9 +455,7 @@ export const getExpenses = async (
     */
 
     if (
-      !canSeeAllExpenses(
-        req.user
-      )
+      !canSeeAllExpenses(req)
     ) {
       filter.createdBy =
         req.user._id;
@@ -554,9 +558,7 @@ export const getExpenseById = async (
     */
 
     if (
-      !canSeeAllExpenses(
-        req.user
-      ) &&
+      !canSeeAllExpenses(req) &&
       String(
         expense.createdBy?._id
       ) !==
@@ -626,10 +628,7 @@ export const updateExpense = async (
     }
 
     if (
-      !canManageExpense(
-        req.user,
-        expense
-      )
+      !canManageExpense(req, expense)
     ) {
       return res.status(403).json({
         success: false,
@@ -839,17 +838,6 @@ export const deleteExpense = async (
   res
 ) => {
   try {
-    if (
-      req.user?.role !==
-      "Admin"
-    ) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "Only Admin can delete expenses.",
-      });
-    }
-
     const { id } =
       req.params;
 
@@ -874,6 +862,13 @@ export const deleteExpense = async (
         success: false,
         message:
           "Expense not found.",
+      });
+    }
+
+    if (!canManageExpense(req, expense)) {
+      return res.status(403).json({
+        success: false,
+        message: "You do not have permission to delete this expense.",
       });
     }
 
@@ -926,18 +921,6 @@ export const approveExpense = async (
   res
 ) => {
   try {
-    if (
-      !isAdminOrManager(
-        req.user
-      )
-    ) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "Only Manager or Admin can approve expenses.",
-      });
-    }
-
     const { id } =
       req.params;
 
@@ -962,6 +945,13 @@ export const approveExpense = async (
         success: false,
         message:
           "Expense not found.",
+      });
+    }
+
+    if (!canManageExpense(req, expense)) {
+      return res.status(403).json({
+        success: false,
+        message: "You do not have permission to approve or reject this expense.",
       });
     }
 
@@ -1032,18 +1022,6 @@ export const rejectExpense = async (
   res
 ) => {
   try {
-    if (
-      !isAdminOrManager(
-        req.user
-      )
-    ) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "Only Manager or Admin can reject expenses.",
-      });
-    }
-
     const { id } =
       req.params;
 
@@ -1068,6 +1046,13 @@ export const rejectExpense = async (
         success: false,
         message:
           "Expense not found.",
+      });
+    }
+
+    if (!canManageExpense(req, expense)) {
+      return res.status(403).json({
+        success: false,
+        message: "You do not have permission to approve or reject this expense.",
       });
     }
 

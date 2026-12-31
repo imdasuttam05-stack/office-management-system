@@ -1,11 +1,12 @@
 import express from "express";
 import requireCompanyContext from "../middleware/companyContext.js";
+import auth from "../middleware/auth.js";
+import requirePermission from "../middleware/permission.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 
 const router = express.Router();
-router.use(requireCompanyContext);
 const STORAGE_DIR = path.join(process.cwd(), "tmp", "salary-slip-pdfs");
 const COMPANY_NAME = "Hansaria Food Pvt Ltd";
 const COMPANY_ADDRESS = "207 MD Road 6th Floor, Room No - 111, Kolkata-700007";
@@ -87,7 +88,7 @@ function buildPdf(slip, companyName, companyAddress) {
   return Buffer.from(pdf, "latin1");
 }
 
-router.post("/", async (req, res) => {
+router.post("/", auth, (req, res, next) => requirePermission("payroll.view", "payroll.generate")(req, res, next), requireCompanyContext, async (req, res) => {
   try {
     const slip = req.body?.slip;
     if (!slip || typeof slip !== "object") return res.status(400).json({ success: false, message: "Salary slip data is required." });
@@ -108,7 +109,7 @@ router.post("/", async (req, res) => {
   }
 });
 
-router.get("/:fileName", async (req, res) => {
+router.get("/:fileName", requireCompanyContext, async (req, res) => {
   try {
     const fileName = path.basename(String(req.params.fileName || ""));
     if (!fileName.toLowerCase().endsWith(".pdf")) return res.status(400).send("Invalid PDF file.");

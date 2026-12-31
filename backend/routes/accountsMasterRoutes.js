@@ -9,9 +9,14 @@ import {
 import auth from "../middleware/auth.js";
 import requireCompanyContext from "../middleware/companyContext.js";
 import businessAudit from "../middleware/businessAudit.js";
+import requirePermission from "../middleware/permission.js";
 
 const router = express.Router();
 router.use(auth, requireCompanyContext, businessAudit);
+router.use((req, res, next) => {
+  const permission = req.method === "GET" ? "accounts.view" : "accounts.journal";
+  return requirePermission(permission)(req, res, next);
+});
 
 router.get("/", async (req, res, next) => {
   try {

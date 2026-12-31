@@ -2,6 +2,7 @@ import express from "express";
 import multer from "multer";
 
 import auth from "../middleware/auth.js";
+import requirePermission from "../middleware/permission.js";
 import { ocrLimiter } from "../middleware/rateLimit.js";
 import {
   checkOcrHealth,
@@ -67,13 +68,14 @@ function handleImageUpload(req, res, next) {
 
 // The browser calls this authenticated endpoint to verify that the private
 // Python/Tesseract service is configured and ready on Render.
-router.get("/health", auth, ocrLimiter, checkOcrHealth);
+router.get("/health", auth, requirePermission("expense.create"), ocrLimiter, checkOcrHealth);
 
 // The browser sends multipart/form-data using the field name "file".
 // The image is validated here and proxied to the private Python OCR service.
 router.post(
   "/",
   auth,
+  requirePermission("expense.create"),
   ocrLimiter,
   handleImageUpload,
   processOcr

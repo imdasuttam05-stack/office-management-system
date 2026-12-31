@@ -12,57 +12,50 @@ import {
 
 import auth from "../middleware/auth.js";
 import requireCompanyContext from "../middleware/companyContext.js";
-import requireRole from "../middleware/role.js";
+import requirePermission from "../middleware/permission.js";
 
 const router = express.Router();
 router.use(auth, requireCompanyContext);
 
 router.post(
   "/",
-  requireRole(
-    "Admin",
-    "Manager",
-    "Employee"
-  ),
+  requirePermission("expense.create"),
   createExpense
 );
 
 router.get(
   "/",
+  requirePermission("expense.view"),
   getExpenses
 );
 
 router.get(
   "/:id",
+  requirePermission("expense.view"),
   getExpenseById
 );
 
 router.put(
   "/:id",
+  requirePermission("expense.edit"),
   updateExpense
 );
 
 router.delete(
   "/:id",
-  requireRole("Admin"),
+  requirePermission("expense.delete"),
   deleteExpense
 );
 
 router.patch(
   "/:id/approve",
-  requireRole(
-    "Admin",
-    "Manager"
-  ),
+  requirePermission("expense.approve"),
   approveExpense
 );
 
 router.patch(
   "/:id/reject",
-  requireRole(
-    "Admin",
-    "Manager"
-  ),
+  requirePermission("expense.reject"),
   rejectExpense
 );
 

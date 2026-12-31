@@ -28,6 +28,7 @@ export const PERMISSIONS = [
   "payroll.generate",
 
   "expense.view",
+  "expense.viewAll",
   "expense.create",
   "expense.edit",
   "expense.delete",
@@ -90,7 +91,8 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     "attendance.edit",
     "leave.view",
     "leave.approve",
-    "expense.view",
+      "expense.view",
+    "expense.viewAll",
     "expense.create",
     "expense.edit",
     "expense.approve",
@@ -243,6 +245,11 @@ export function getDefaultPermissionsForUser(user) {
   const custom = Array.isArray(user?.permissions)
     ? user.permissions.filter(Boolean)
     : [];
+
+  // A customized empty list means the user deliberately has no module access.
+  if (user?.permissionsCustomized === true) {
+    return [...new Set(custom)];
+  }
 
   if (custom.length) {
     return [...new Set(custom)];

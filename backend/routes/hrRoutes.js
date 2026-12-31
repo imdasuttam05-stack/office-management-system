@@ -1,4 +1,6 @@
 import express from "express";
+import auth from "../middleware/auth.js";
+import requirePermission from "../middleware/permission.js";
 import requireCompanyContext from "../middleware/companyContext.js";
 import multer from "multer";
 import { getConfiguredMailProvider } from "../services/mailService.js";
@@ -63,6 +65,46 @@ import {
 const router = express.Router();
 
 import { carryForwardOpeningBalances, getOpeningBalanceSnapshot } from "../controllers/openingBalanceController.js";
+
+// Resolve a permission for every HR/payroll request. Unknown paths fail closed.
+function hrPermissionForRequest(req) {
+  let path = String(req.path || "/").replace(/^\/payroll(?=\/)/, "");
+  if (!path.startsWith("/")) path = `/${path}`;
+  const method = String(req.method || "GET").toUpperCase();
+
+  if (/^\/(?:companies|company)(?:\/|$)/.test(path)) return "users.manageAdmin";
+  if (path.startsWith("/financial-year/opening-balances")) return "accounts.view";
+  if (path.startsWith("/financial-year/carry-forward")) return "accounts.journal";
+  if (path === "/email/status") return "users.manageAdmin";
+  if (/^\/(?:employees|employee-tasks|employee-letter-types|employee-letters)(?:\/|$)/.test(path)) {
+    if (method === "GET") return "employees.view";
+    if (path.includes("/preview")) return "employees.view";
+    return method === "POST" ? "employees.create" : "employees.edit";
+  }
+  if (/^\/(?:attendance|attendance-settings)(?:\/|$)/.test(path)) {
+    if (method === "GET") return "attendance.view";
+    return method === "POST" ? "attendance.create" : "attendance.edit";
+  }
+  if (path.startsWith("/shifts")) return method === "GET" ? "attendance.view" : "attendance.edit";
+  if (path.startsWith("/leaves")) {
+    if (method === "GET") return "leave.view";
+    return method === "POST" ? "leave.create" : "leave.approve";
+  }
+  if (path.startsWith("/holidays")) return method === "GET" ? "leave.view" : "leave.approve";
+  if (path.startsWith("/reports/attendance")) return "reports.view";
+  if (path.startsWith("/reports/salary")) return "payroll.view";
+  if (path.includes("payroll-approvals") || path.startsWith("/approvals")) return "payroll.edit";
+  if (path.includes("salary/generate") || path.includes("salaries/generate")) return "payroll.generate";
+  if (path.includes("salary-slip") || path.startsWith("/salaries")) return method === "GET" ? "payroll.view" : "payroll.edit";
+  if (path.startsWith("/options")) return method === "GET" ? ["employees.view", "reports.view", "payroll.view"] : "employees.edit";
+  return "users.manageAdmin";
+}
+
+router.use(auth);
+router.use((req, res, next) => {
+  const required = hrPermissionForRequest(req);
+  return requirePermission(...(Array.isArray(required) ? required : [required]))(req, res, next);
+});
 
 // All HR/payroll business endpoints are company + financial-year scoped.
 // Company list/create must remain available before the first selection.

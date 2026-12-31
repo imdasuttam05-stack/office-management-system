@@ -73,6 +73,7 @@ function userResponse(user) {
     effectiveRole: effectiveRole(user),
     isMainAdmin: Boolean(user.isMainAdmin),
     permissions: getDefaultPermissionsForUser(user),
+    permissionsCustomized: Boolean(user.permissionsCustomized),
     companyId: user.companyId ? String(user.companyId) : null,
     branchId: user.branchId ? String(user.branchId) : null,
     warehouseIds: Array.isArray(user.warehouseIds)

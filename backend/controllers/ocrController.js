@@ -328,6 +328,8 @@ export const processOcr = async (req, res) => {
         data.fields && typeof data.fields === "object"
           ? data.fields
           : {},
+      engine: typeof data.engine === "string" ? data.engine : "Tesseract",
+      warning: typeof data.warning === "string" ? data.warning : "",
     });
   } catch (error) {
     const timedOut = error?.name === "AbortError";

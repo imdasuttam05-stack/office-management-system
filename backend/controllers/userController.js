@@ -1,7 +1,7 @@
 import bcrypt from "bcrypt";
 import mongoose from "mongoose";
 import User from "../models/User.js";
-import { getDefaultPermissionsForUser } from "../config/permissions.js";
+import { getDefaultPermissionsForUser, PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, permissionDescription } from "../config/permissions.js";
 
 const BCRYPT_ROUNDS = Math.max(
   10,
@@ -56,6 +56,7 @@ function userResponse(user) {
     effectiveRole: user.isMainAdmin ? "MAIN_ADMIN" : user.role,
     isMainAdmin: Boolean(user.isMainAdmin),
     permissions: getDefaultPermissionsForUser(user),
+    permissionsCustomized: Boolean(user.permissionsCustomized),
     companyId: user.companyId ? String(user.companyId) : null,
     branchId: user.branchId ? String(user.branchId) : null,
     warehouseIds: Array.isArray(user.warehouseIds)
@@ -93,8 +94,7 @@ function normalizePermissions(input) {
     ...new Set(
       input
         .map((value) => String(value || "").trim())
-        .filter(Boolean)
-        .filter((value) => value === "*" || /^[a-zA-Z0-9_.-]{2,150}$/.test(value))
+        .filter((value) => PERMISSIONS.includes(value) && value !== "users.manageAdmin" && value !== "users.changePermission")
     ),
   ];
 }
@@ -119,12 +119,38 @@ function normalizeScope(reqBody) {
   };
 }
 
+// GET /api/users/permission-catalog
+export const getPermissionCatalog = async (req, res) => {
+  if (!isMainAdmin(req.user)) {
+    return res.status(403).json({
+      success: false,
+      message: "Only Main Admin can assign custom module permissions.",
+    });
+  }
+
+  const groups = {};
+  const assignablePermissions = PERMISSIONS.filter(
+    (key) => key !== "users.manageAdmin" && key !== "users.changePermission"
+  );
+  for (const key of assignablePermissions) {
+    const [module] = key.split(".");
+    if (!groups[module]) groups[module] = [];
+    groups[module].push({ key, label: permissionDescription(key) });
+  }
+
+  return res.json({
+    success: true,
+    groups,
+    roleDefaults: ROLE_DEFAULT_PERMISSIONS,
+  });
+};
+
 // GET /api/users
 export const listUsers = async (req, res) => {
   try {
     const users = await User.find({})
       .select(
-        "name email mobile role isMainAdmin permissions companyId branchId warehouseIds department employeeId isActive isVerified lastLogin createdAt"
+        "name email mobile role isMainAdmin permissions permissionsCustomized companyId branchId warehouseIds department employeeId isActive isVerified lastLogin createdAt"
       )
       .sort({ createdAt: -1 })
       .lean();
@@ -223,11 +249,10 @@ export const createUser = async (req, res) => {
     const scope = normalizeScope(req.body);
 
     const requestedPermissions = normalizePermissions(req.body?.permissions);
+    const permissionsCustomized = isMainAdmin(actor) && req.body?.permissionsCustomized === true;
 
     // Only Main Admin may grant custom permissions at creation time.
-    const permissions = isMainAdmin(actor)
-      ? requestedPermissions
-      : [];
+    const permissions = permissionsCustomized ? requestedPermissions : [];
 
     const user = await User.create({
       name,
@@ -237,6 +262,7 @@ export const createUser = async (req, res) => {
       role,
       isMainAdmin: requestedMainAdmin,
       permissions,
+      permissionsCustomized,
       ...scope,
       createdBy: actor._id,
       isVerified: true,
@@ -296,6 +322,34 @@ export const updateUser = async (req, res) => {
 
     const actorIsMainAdmin = isMainAdmin(req.user);
     const isSelf = String(req.user._id) === String(user._id);
+    const accessChanged = req.body?.role !== undefined || req.body?.permissions !== undefined || req.body?.permissionsCustomized !== undefined;
+    const actorPermissions = Array.isArray(req.permissions) ? req.permissions : [];
+    const actorCan = (key) => actorIsMainAdmin || actorPermissions.includes("*") || actorPermissions.includes(key);
+
+    // Do not let a generic users.edit grant implicitly change roles, disable
+    // accounts, or modify module permissions. Each action needs its own grant.
+    const roleChanged = req.body?.role !== undefined && String(req.body.role) !== String(user.role);
+    if (roleChanged && !actorCan("users.changeRole")) {
+      return res.status(403).json({ success: false, message: "You do not have permission to change user roles." });
+    }
+    const isDeactivation = req.body?.isActive === false && user.isActive !== false;
+    if (isDeactivation && !actorCan("users.disable")) {
+      return res.status(403).json({ success: false, message: "You do not have permission to deactivate users." });
+    }
+    const profileChanged =
+      (req.body?.name !== undefined && String(req.body.name).trim() !== String(user.name || "")) ||
+      (req.body?.email !== undefined && normalizeEmail(req.body.email) !== normalizeEmail(user.email)) ||
+      (req.body?.mobile !== undefined && normalizeMobile(req.body.mobile) !== normalizeMobile(user.mobile)) ||
+      Boolean(req.body?.password) ||
+      (req.body?.companyId !== undefined && String(req.body.companyId || "") !== String(user.companyId || "")) ||
+      (req.body?.branchId !== undefined && String(req.body.branchId || "") !== String(user.branchId || "")) ||
+      (req.body?.warehouseIds !== undefined && JSON.stringify(req.body.warehouseIds || []) !== JSON.stringify((user.warehouseIds || []).map(String))) ||
+      (req.body?.department !== undefined && String(req.body.department || "").trim() !== String(user.department || "")) ||
+      (req.body?.employeeId !== undefined && String(req.body.employeeId || "") !== String(user.employeeId || "")) ||
+      (req.body?.isActive === true && user.isActive === false);
+    if (profileChanged && !actorCan("users.edit")) {
+      return res.status(403).json({ success: false, message: "You do not have permission to edit user details." });
+    }
 
     const name = String(req.body?.name ?? user.name).trim();
     const email = normalizeEmail(req.body?.email ?? user.email);
@@ -418,7 +472,7 @@ export const updateUser = async (req, res) => {
       }
     }
 
-    if (req.body?.permissions !== undefined) {
+    if (req.body?.permissions !== undefined || req.body?.permissionsCustomized !== undefined) {
       if (!actorIsMainAdmin) {
         return res.status(403).json({
           success: false,
@@ -426,9 +480,13 @@ export const updateUser = async (req, res) => {
         });
       }
 
-      user.permissions = normalizePermissions(req.body.permissions);
+      user.permissionsCustomized = req.body?.permissionsCustomized !== false;
+      user.permissions = user.permissionsCustomized
+        ? normalizePermissions(req.body?.permissions)
+        : [];
       if (user.isMainAdmin) {
         user.permissions = ["*"];
+        user.permissionsCustomized = true;
       }
     }
 
@@ -488,6 +546,9 @@ export const updateUser = async (req, res) => {
     if (password) {
       user.passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
       user.passwordChangedAt = new Date();
+      user.tokenVersion = Number(user.tokenVersion || 0) + 1;
+    } else if (accessChanged) {
+      // Force a fresh login so the frontend reloads the new permissions.
       user.tokenVersion = Number(user.tokenVersion || 0) + 1;
     }
 

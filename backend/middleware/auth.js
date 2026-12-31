@@ -31,7 +31,7 @@ export default async function auth(req, res, next) {
     }
 
     const user = await User.findById(decoded.userId).select(
-      "_id name email mobile role isMainAdmin permissions companyId branchId warehouseIds department employeeId isVerified isActive lastLogin passwordChangedAt tokenVersion"
+      "_id name email mobile role isMainAdmin permissions permissionsCustomized companyId branchId warehouseIds department employeeId isVerified isActive lastLogin passwordChangedAt tokenVersion"
     );
 
     if (!user) {

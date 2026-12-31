@@ -3,6 +3,7 @@ import auth from "../middleware/auth.js";
 import requirePermission from "../middleware/permission.js";
 import {
   listUsers,
+  getPermissionCatalog,
   createUser,
   updateUser,
 } from "../controllers/userController.js";
@@ -17,6 +18,12 @@ router.get(
   listUsers
 );
 
+router.get(
+  "/permission-catalog",
+  requirePermission("users.view"),
+  getPermissionCatalog
+);
+
 router.post(
   "/",
   requirePermission("users.create"),
@@ -25,7 +32,7 @@ router.post(
 
 router.patch(
   "/:id",
-  requirePermission("users.edit", "users.changeRole", "users.changePermission"),
+  requirePermission("users.edit", "users.changeRole", "users.changePermission", "users.disable"),
   updateUser
 );
 

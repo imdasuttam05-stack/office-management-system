@@ -23,18 +23,20 @@ export default function requirePermission(...requiredPermissions) {
 
       // Main Admin always has full access.
       if (req.user.isMainAdmin) {
+        req.permissions = ["*"];
         return next();
       }
 
-      // Explicit user permissions override the role defaults.
+      // An explicitly customized list (including an empty list) wins over
+      // role defaults. This is what lets an Admin grant only selected modules.
       let grantedPermissions =
-        Array.isArray(req.user.permissions) && req.user.permissions.length
+        Array.isArray(req.user.permissions) &&
+        (req.user.permissionsCustomized === true || req.user.permissions.length)
           ? req.user.permissions.filter(Boolean)
           : [];
 
-      // If the user has no explicit permissions, load the current role
-      // from MongoDB. This makes role changes effective without redeploying.
-      if (!grantedPermissions.length) {
+      // Only users without custom permissions inherit their Role catalogue.
+      if (req.user.permissionsCustomized !== true && !grantedPermissions.length) {
         const role = await Role.findOne({
           name: req.user.role,
         })
@@ -48,7 +50,7 @@ export default function requirePermission(...requiredPermissions) {
 
       // Backward-compatible fallback for existing installations if the
       // system role catalog has not been seeded yet.
-      if (!grantedPermissions.length) {
+      if (req.user.permissionsCustomized !== true && !grantedPermissions.length) {
         grantedPermissions = getDefaultPermissionsForUser(req.user);
       }
 

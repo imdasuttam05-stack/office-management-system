@@ -3,6 +3,7 @@ import multer from "multer";
 import auth from "../middleware/auth.js";
 import requireCompanyContext from "../middleware/companyContext.js";
 import businessAudit from "../middleware/businessAudit.js";
+import requirePermission from "../middleware/permission.js";
 import { previewCompanyBookImport, importCompanyBookRows } from "../controllers/companyBookImportController.js";
 
 const router = express.Router();
@@ -17,6 +18,10 @@ const upload = multer({
 });
 
 router.use(auth, requireCompanyContext, businessAudit);
+router.use((req, res, next) => {
+  const permission = req.method === "POST" ? "purchase.create" : "purchase.view";
+  return requirePermission(permission)(req, res, next);
+});
 router.post("/preview", upload.single("file"), previewCompanyBookImport);
 router.post("/import", importCompanyBookRows);
 
