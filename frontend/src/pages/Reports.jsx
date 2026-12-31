@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { hrApi } from "../lib/hrApi.js";
 import { sendSalarySlipToWhatsApp } from "../lib/whatsappSalarySlip.js";
+import { hasPermission } from "../lib/permissions.js";
 
 const API_URL = (import.meta.env.VITE_API_URL || "https://office-management-system-ikx8.onrender.com").replace(/\/+$/, "");
 
@@ -37,11 +38,20 @@ export default function Reports() {
   const location = useLocation();
   const navigate = useNavigate();
   const path = location.pathname;
-  const [tab, setTab] = useState(path.includes("salary") || path.includes("payroll") ? "salary" : "attendance");
+  let storedUser = null;
+  try { storedUser = JSON.parse(localStorage.getItem("user") || localStorage.getItem("currentUser") || "null"); } catch { storedUser = null; }
+  const canAttendanceReports = hasPermission(storedUser, "reports.view");
+  const canSalaryReports = hasPermission(storedUser, "payroll.view");
+  const routeTab = path.includes("salary") || path.includes("payroll") ? "salary" : "attendance";
+  const [tab, setTab] = useState(routeTab);
 
   useEffect(() => {
-    setTab(path.includes("salary") || path.includes("payroll") ? "salary" : "attendance");
-  }, [path]);
+    setTab(routeTab);
+  }, [routeTab]);
+
+  const activeTab = canSalaryReports && (tab === "salary" || !canAttendanceReports)
+    ? "salary"
+    : "attendance";
 
   return (
     <main style={S.page}>
@@ -53,12 +63,16 @@ export default function Reports() {
             <p style={S.subtitle}>Company-wise, daily, monthly and staff-wise reports with Excel export and print-ready PDF.</p>
           </div>
           <div style={S.headerActions}>
-            <button type="button" style={tab === "attendance" ? S.tabActive : S.tab} onClick={() => { setTab("attendance"); navigate("/reports/attendance"); }}>Attendance</button>
-            <button type="button" style={tab === "salary" ? S.tabActive : S.tab} onClick={() => { setTab("salary"); navigate("/reports/salary"); }}>Salary / Payroll</button>
+            {canAttendanceReports && (
+              <button type="button" style={activeTab === "attendance" ? S.tabActive : S.tab} onClick={() => { setTab("attendance"); navigate("/reports/attendance"); }}>Attendance</button>
+            )}
+            {canSalaryReports && (
+              <button type="button" style={activeTab === "salary" ? S.tabActive : S.tab} onClick={() => { setTab("salary"); navigate("/reports/salary"); }}>Salary / Payroll</button>
+            )}
           </div>
         </header>
 
-        {tab === "attendance" ? <AttendanceReports /> : <SalaryReports />}
+        {activeTab === "salary" ? <SalaryReports /> : <AttendanceReports />}
       </div>
     </main>
   );

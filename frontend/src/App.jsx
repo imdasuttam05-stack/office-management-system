@@ -102,209 +102,91 @@ export default function App() {
           />
 
           {/* =====================================
-              PROTECTED USER ROUTES
+              AUTHENTICATED COMPANY WORKSPACE
           ====================================== */}
           <Route element={<ProtectedRoute />}>
+            <Route path="/company-selection" element={<CompanySelection />} />
             <Route element={<CompanyWorkspaceLayout />}>
-              <Route path="/company-selection" element={<CompanySelection />} />
+              <Route element={<ProtectedRoute permission="dashboard.view" />}>
+                <Route path="/dashboard" element={<Dashboard />} />
+              </Route>
 
-            {/* ================================
-                MAIN
-            ================================= */}
-            <Route
-              path="/dashboard"
-              element={<Dashboard />}
-            />
+              <Route element={<ProtectedRoute permission={["expense.view", "expense.create"]} />}>
+                <Route path="/expenses" element={<Expense />} />
+              </Route>
 
-            <Route
-              path="/expenses"
-              element={<Expense />}
-            />
+              <Route element={<ProtectedRoute permission={["expense.approve", "payroll.edit"]} />}>
+                <Route path="/approvals" element={<PayrollApprovals />} />
+              </Route>
 
-            <Route
-              path="/approvals"
-              element={<PayrollApprovals />}
-            />
+              {/* Accounts */}
+              <Route element={<ProtectedRoute permission="accounts.view" />}>
+                <Route path="/accounts" element={<AccountsMasters />} />
+                <Route path="/accounts/workspace" element={<AccountsWorkspace />} />
+                <Route path="/accounting" element={<Accounting />} />
+                <Route path="/voucher" element={<VoucherCenter />} />
+              </Route>
+              <Route element={<ProtectedRoute permission={["purchase.view", "sales.view", "stock.view", "manufacturing.view", "accounts.view"]} />}>
+                <Route path="/operations" element={<IntegratedOperations />} />
+              </Route>
 
-            {/* ================================
-                ACCOUNTS / INVENTORY
-            ================================= */}
-            <Route
-              path="/accounts"
-              element={<AccountsMasters />}
-            />
+              <Route element={<ProtectedRoute permission="stock.view" />}>
+                <Route path="/inventory-masters" element={<InventoryMasters />} />
+                <Route path="/inventory" element={<Inventory />} />
+              </Route>
 
-            <Route
-              path="/accounts/workspace"
-              element={<AccountsWorkspace />}
-            />
+              <Route element={<ProtectedRoute permission={["purchase.view", "purchase.create"]} />}>
+                <Route path="/inventory/raw-material-purchase" element={<RawMaterialPurchase />} />
+                <Route path="/raw-material-purchase" element={<RawMaterialPurchase />} />
+              </Route>
 
-            <Route
-              path="/inventory-masters"
-              element={<InventoryMasters />}
-            />
+              <Route element={<ProtectedRoute permission={["manufacturing.view", "manufacturing.jobOrder", "manufacturing.production"]} />}>
+                <Route path="/manufacturing" element={<Manufacturing />} />
+                <Route path="/voucher/job-order-stock" element={<JobOrderStockReport />} />
+              </Route>
 
-            <Route
-              path="/inventory/raw-material-purchase"
-              element={<RawMaterialPurchase />}
-            />
+              <Route element={<ProtectedRoute permission={["sales.view", "sales.create"]} />}>
+                <Route path="/sales" element={<AccountsWorkspace />} />
+              </Route>
 
-            {/* Support the shorter existing URL too */}
-            <Route
-              path="/raw-material-purchase"
-              element={<RawMaterialPurchase />}
-            />
+              <Route element={<ProtectedRoute permission="reports.view" />}>
+                <Route path="/gst" element={<GSTReports />} />
+                <Route path="/reports" element={<Reports />} />
+                <Route path="/reports/attendance" element={<Reports />} />
+                <Route path="/reports/leave" element={<Reports />} />
+                <Route path="/reports/business" element={<Reports />} />
+              </Route>
 
-            <Route
-              path="/manufacturing"
-              element={<Manufacturing />}
-            />
+              <Route element={<ProtectedRoute permission="payroll.view" />}>
+                <Route path="/reports/salary" element={<Reports />} />
+                <Route path="/payroll/report" element={<PayrollReport />} />
+                <Route path="/salary/slips" element={<PayrollReport />} />
+              </Route>
 
-            <Route
-              path="/inventory"
-              element={<Inventory />}
-            />
+              {/* HR */}
+              <Route element={<ProtectedRoute permission={["employees.view", "employees.create"]} />}>
+                <Route path="/employees" element={<Employees />} />
+              </Route>
+              <Route element={<ProtectedRoute permission={["attendance.view", "attendance.create"]} />}>
+                <Route path="/attendance" element={<Attendance />} />
+                <Route path="/holidays" element={<HolidayCalendar />} />
+                <Route path="/shifts" element={<ShiftManagement />} />
+              </Route>
+              <Route element={<ProtectedRoute permission={["leave.view", "leave.create"]} />}>
+                <Route path="/leave" element={<LeaveManagement />} />
+                <Route path="/leaves" element={<LeaveManagement />} />
+              </Route>
 
-            <Route
-              path="/accounting"
-              element={<Accounting />}
-            />
+              {/* Payroll */}
+              <Route element={<ProtectedRoute permission={["payroll.view", "payroll.create"]} />}>
+                <Route path="/payroll" element={<Payroll />} />
+                <Route path="/salary" element={<Salary />} />
+              </Route>
 
-            <Route
-              path="/operations"
-              element={<IntegratedOperations />}
-            />
-
-            <Route
-              path="/voucher"
-              element={<VoucherCenter />}
-            />
-
-            <Route
-              path="/voucher/job-order-stock"
-              element={<JobOrderStockReport />}
-            />
-
-            {/* ================================
-                SALES / GST
-            ================================= */}
-            <Route
-              path="/sales"
-              element={<AccountsWorkspace />}
-            />
-
-            <Route
-              path="/gst"
-              element={<GSTReports />}
-            />
-
-            {/* ================================
-                HR MANAGEMENT
-            ================================= */}
-            <Route
-              path="/employees"
-              element={<Employees />}
-            />
-
-            <Route
-              path="/attendance"
-              element={<Attendance />}
-            />
-
-            <Route
-              path="/leave"
-              element={<LeaveManagement />}
-            />
-
-            {/* Existing Attendance.jsx uses /leaves
-                in one action, so keep both working. */}
-            <Route
-              path="/leaves"
-              element={<LeaveManagement />}
-            />
-
-            <Route
-              path="/holidays"
-              element={<HolidayCalendar />}
-            />
-
-            <Route
-              path="/shifts"
-              element={<ShiftManagement />}
-            />
-
-            {/* ================================
-                REPORTS
-            ================================= */}
-            <Route
-              path="/reports"
-              element={<Reports />}
-            />
-
-            <Route
-              path="/reports/attendance"
-              element={<Reports />}
-            />
-
-            <Route
-              path="/reports/leave"
-              element={<Reports />}
-            />
-
-            <Route
-              path="/reports/salary"
-              element={<Reports />}
-            />
-
-            <Route
-              path="/reports/business"
-              element={<Reports />}
-            />
-
-            {/* Existing dedicated payroll report */}
-            <Route
-              path="/payroll/report"
-              element={<PayrollReport />}
-            />
-
-            {/* ================================
-                PAYROLL
-            ================================= */}
-            <Route
-              path="/payroll"
-              element={<Payroll />}
-            />
-
-            <Route
-              path="/salary"
-              element={<Salary />}
-            />
-
-            {/* Salary Slips currently use the
-                existing payroll report screen. */}
-            <Route
-              path="/salary/slips"
-              element={<PayrollReport />}
-            />
-
-            </Route>
-          </Route>
-
-          {/* =====================================
-              ADMIN ONLY
-          ====================================== */}
-          <Route
-            element={
-              <ProtectedRoute
-                allowedRoles={["Admin"]}
-              />
-            }
-          >
-            <Route element={<CompanyWorkspaceLayout />}>
-              <Route
-                path="/users"
-                element={<Users />}
-              />
+              {/* User management is visible only when explicitly granted. */}
+              <Route element={<ProtectedRoute permission="users.view" />}>
+                <Route path="/users" element={<Users />} />
+              </Route>
             </Route>
           </Route>
 

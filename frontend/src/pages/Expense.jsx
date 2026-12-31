@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { hasPermission } from "../lib/permissions.js";
 
 /* =========================================================
    API CONFIGURATION
@@ -26,9 +27,7 @@ function getStoredUser() {
 }
 
 function canApproveDuplicate() {
-  const user = getStoredUser();
-  const role = String(user?.role || user?.userRole || "").toLowerCase();
-  return Boolean(user?.isMainAdmin) || ["admin", "manager"].includes(role);
+  return hasPermission(getStoredUser(), "expense.approve");
 }
 
 function getAuthHeaders() {
@@ -77,6 +76,13 @@ const initialForm = {
 ========================================================= */
 
 export default function Expense() {
+  const currentUser = getStoredUser();
+  const canViewExpenses = hasPermission(currentUser, "expense.view");
+  const canCreateExpense = hasPermission(currentUser, "expense.create");
+  const canDeleteExpense = hasPermission(currentUser, "expense.delete");
+  const canApproveExpense = hasPermission(currentUser, "expense.approve");
+  const canRejectExpense = hasPermission(currentUser, "expense.reject");
+
   const [form, setForm] = useState(initialForm);
 
   const [expenses, setExpenses] = useState([]);
@@ -85,6 +91,7 @@ export default function Expense() {
   const [loadingExpenses, setLoadingExpenses] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrStage, setOcrStage] = useState("");
+  const [ocrEngine, setOcrEngine] = useState("AI Vision (when enabled) / Tesseract fallback");
 
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -128,6 +135,11 @@ export default function Expense() {
   ========================================================= */
 
   async function loadExpenses() {
+    if (!canViewExpenses) {
+      setExpenses([]);
+      setLoadingExpenses(false);
+      return;
+    }
     try {
       setLoadingExpenses(true);
       setError("");
@@ -224,6 +236,10 @@ export default function Expense() {
   ========================================================= */
 
   function openUploadModal() {
+    if (!canCreateExpense) {
+      setError("You do not have permission to create or scan an expense.");
+      return;
+    }
     setShowUploadModal(true);
     setError("");
     setMessage("");
@@ -375,6 +391,10 @@ export default function Expense() {
   }
 
   async function useUploadedBill() {
+    if (!canCreateExpense) {
+      setError("You do not have permission to scan an expense.");
+      return;
+    }
     if (!selectedFile) {
       setError("Please select a bill or invoice first.");
       return;
@@ -426,6 +446,7 @@ export default function Expense() {
           healthData.message || "OCR service is not ready. Check the Render OCR service and try again."
         );
       }
+      setOcrEngine(healthData.engine || "Tesseract");
 
       setOcrStage("Preparing image...");
       const uploadFile = await prepareOcrUpload(selectedFile);
@@ -461,24 +482,25 @@ export default function Expense() {
         );
       }
 
+      if (data.engine) setOcrEngine(data.engine);
       const extractedText = String(data.text || "").trim();
       const lines = Array.isArray(data.lines) ? data.lines : [];
-
-      if (!extractedText && !lines.length) {
-        throw new Error("No readable text was found in this image.");
-      }
-
       const ocrFields = data.fields && typeof data.fields === "object"
         ? data.fields
         : {};
+      const rawPreview = extractedText || String(ocrFields.rawText || "").trim() || lines.join("\n");
 
-      setOcrTextPreview(extractedText);
-      // A new voucher scan must not keep values from the previously opened
-      // expense. Fill only values actually detected in this uploaded image.
+      if (!rawPreview && !Object.values(ocrFields).some((value) => String(value || "").trim())) {
+        throw new Error("No readable text or expense fields were found in this image.");
+      }
+
+      setOcrTextPreview(rawPreview);
+      // Keep manually entered values intact; only replace a form value when
+      // the scan returned a non-empty, validated value for that field.
       const detectedFields = {
         date: normalizeOcrDate(ocrFields.date),
         natureOfExpense: String(ocrFields.natureOfExpense || "").trim(),
-        amount: String(ocrFields.amount || "").trim(),
+        amount: normalizeOcrAmount(ocrFields.amount),
         gpayNo: String(ocrFields.gpayNo || "").trim(),
         payeeName: String(ocrFields.payeeName || "").trim(),
         billNo: String(ocrFields.billNo || "").trim(),
@@ -497,22 +519,27 @@ export default function Expense() {
         (key) => Boolean(detectedFields[key])
       );
 
-      setForm((previous) => ({
-        ...previous,
-        ...detectedFields,
-      }));
+      setForm((previous) => {
+        const next = { ...previous };
+        Object.entries(detectedFields).forEach(([key, value]) => {
+          if (value !== "") next[key] = value;
+        });
+        return next;
+      });
 
+      const engineText = data.engine ? ` Using ${data.engine}.` : "";
+      const warningText = data.warning ? ` ${data.warning}` : "";
       if (detectedNames.length === 0) {
         setMessage(
-          "OCR read the image, but could not reliably identify any expense fields. Review the Raw OCR Text and enter the details manually, or upload a clearer, straight-facing image."
+          `The image was read, but no expense field could be confidently identified. Review Raw OCR Text and enter the details manually, or upload a clearer, straight-facing image.${engineText}${warningText}`
         );
       } else {
         const detectedLabels = detectedNames.map((key) => fieldLabels[key]).join(", ");
         const confidenceText = data.confidence != null
-          ? ` (${Number(data.confidence).toFixed(0)}% text confidence)`
+          ? ` (${Number(data.confidence).toFixed(0)}% confidence)`
           : "";
         setMessage(
-          `OCR detected ${detectedNames.length} of 7 expense fields${confidenceText}: ${detectedLabels}. Please verify the values before saving.`
+          `Filled ${detectedNames.length} of 7 expense fields${confidenceText}: ${detectedLabels}. Please verify all values before saving.${engineText}${warningText}`
         );
       }
 
@@ -534,18 +561,25 @@ export default function Expense() {
     const raw = String(value).trim();
 
     let match = raw.match(/^(\d{1,2})[.\/|-](\d{1,2})[.\/|-](\d{4})$/);
+    let year; let month; let day;
     if (match) {
-      const [, dd, mm, yyyy] = match;
-      return `${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+      [, day, month, year] = match;
+    } else {
+      match = raw.match(/^(\d{4})[.\/|-](\d{1,2})[.\/|-](\d{1,2})$/);
+      if (!match) return "";
+      [, year, month, day] = match;
     }
+    year = Number(year); month = Number(month); day = Number(day);
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (!year || check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return "";
+    return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
 
-    match = raw.match(/^(\d{4})[.\/|-](\d{1,2})[.\/|-](\d{1,2})$/);
-    if (match) {
-      const [, yyyy, mm, dd] = match;
-      return `${yyyy}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
-    }
-
-    return "";
+  function normalizeOcrAmount(value) {
+    const raw = String(value || "").replace(/₹|INR|Rs\.?/gi, "").replace(/,/g, "").trim();
+    if (!raw || !/^\d+(?:\.\d{1,2})?$/.test(raw)) return "";
+    const amount = Number(raw);
+    return Number.isFinite(amount) && amount > 0 && amount <= 1000000000 ? String(amount) : "";
   }
 
   /* =========================================================
@@ -555,6 +589,10 @@ export default function Expense() {
   async function saveExpense(
     forceSave = false
   ) {
+    if (!canCreateExpense) {
+      setError("You do not have permission to create expenses.");
+      return;
+    }
     try {
       setLoading(true);
       setError("");
@@ -691,6 +729,11 @@ export default function Expense() {
     id,
     status
   ) {
+    const required = status === "approve" ? canApproveExpense : canRejectExpense;
+    if (!required) {
+      setError("You do not have permission to change this expense status.");
+      return;
+    }
     try {
       setError("");
       setMessage("");
@@ -744,6 +787,10 @@ export default function Expense() {
   ========================================================= */
 
   async function deleteExpense(id) {
+    if (!canDeleteExpense) {
+      setError("You do not have permission to delete expenses.");
+      return;
+    }
     const confirmed =
       window.confirm(
         "Are you sure you want to delete this expense?"
@@ -915,30 +962,26 @@ export default function Expense() {
 
         <div className="header-actions">
 
-          <button
-            className="upload-button"
-            type="button"
-            onClick={
-              openUploadModal
-            }
-          >
-            📎 Upload / Scan Bill
-          </button>
+          {canCreateExpense && (
+            <button
+              className="upload-button"
+              type="button"
+              onClick={openUploadModal}
+            >
+              📎 Upload / Scan Bill
+            </button>
+          )}
 
-          <button
-            className="refresh-button"
-            type="button"
-            onClick={
-              loadExpenses
-            }
-            disabled={
-              loadingExpenses
-            }
-          >
-            {loadingExpenses
-              ? "Loading..."
-              : "↻ Refresh"}
-          </button>
+          {canViewExpenses && (
+            <button
+              className="refresh-button"
+              type="button"
+              onClick={loadExpenses}
+              disabled={loadingExpenses}
+            >
+              {loadingExpenses ? "Loading..." : "↻ Refresh"}
+            </button>
+          )}
 
         </div>
 
@@ -964,7 +1007,7 @@ export default function Expense() {
         </div>
       )}
 
-      {ocrTextPreview && (
+      {canCreateExpense && ocrTextPreview && (
         <details className="ocr-text-review">
           <summary>View raw OCR text for manual checking</summary>
           <pre>{ocrTextPreview}</pre>
@@ -973,6 +1016,7 @@ export default function Expense() {
 
       {/* SUMMARY */}
 
+      {canViewExpenses && (
       <div className="top-summary-grid">
 
         <div className="top-summary-card">
@@ -1042,13 +1086,16 @@ export default function Expense() {
         </div>
 
       </div>
+      )}
 
       {/* FORM + SUMMARY */}
 
+      {(canCreateExpense || canViewExpenses) && (
       <div className="expense-grid">
 
         {/* FORM */}
 
+        {canCreateExpense && (
         <section className="expense-card">
 
           <div className="card-title-row">
@@ -1312,9 +1359,11 @@ export default function Expense() {
           </form>
 
         </section>
+        )}
 
         {/* SUMMARY */}
 
+        {canViewExpenses && (
         <section className="expense-card summary-card">
 
           <div className="summary-header">
@@ -1389,11 +1438,14 @@ export default function Expense() {
           </div>
 
         </section>
+        )}
 
       </div>
+      )}
 
       {/* EXISTING EXPENSES */}
 
+      {canViewExpenses && (
       <section className="expense-card existing-card">
 
         <div className="existing-header">
@@ -1411,15 +1463,15 @@ export default function Expense() {
 
           <div className="existing-actions">
 
-            <button
-              type="button"
-              className="outline-upload-button"
-              onClick={
-                openUploadModal
-              }
-            >
-              + Add Bill
-            </button>
+            {canCreateExpense && (
+              <button
+                type="button"
+                className="outline-upload-button"
+                onClick={openUploadModal}
+              >
+                + Add Bill
+              </button>
+            )}
 
             <span className="count-badge">
               {expenses.length}
@@ -1458,16 +1510,15 @@ export default function Expense() {
               expense.
             </p>
 
-            <button
-              type="button"
-              className="empty-action"
-              onClick={
-                openUploadModal
-              }
-            >
-              📎 Upload / Scan
-              Bill
-            </button>
+            {canCreateExpense && (
+              <button
+                type="button"
+                className="empty-action"
+                onClick={openUploadModal}
+              >
+                📎 Upload / Scan Bill
+              </button>
+            )}
 
           </div>
         ) : (
@@ -1565,9 +1616,7 @@ export default function Expense() {
 
                         <div className="action-buttons">
 
-                          {expense.status ===
-                            "pending" && (
-                            <>
+                          {expense.status === "pending" && canApproveExpense && (
                               <button
                                 className="approve-button"
                                 type="button"
@@ -1580,7 +1629,9 @@ export default function Expense() {
                               >
                                 ✓ Approve
                               </button>
+                          )}
 
+                          {expense.status === "pending" && canRejectExpense && (
                               <button
                                 className="reject-button"
                                 type="button"
@@ -1593,9 +1644,9 @@ export default function Expense() {
                               >
                                 × Reject
                               </button>
-                            </>
                           )}
 
+                          {canDeleteExpense && (
                           <button
                             className="delete-button"
                             type="button"
@@ -1607,6 +1658,7 @@ export default function Expense() {
                           >
                             Delete
                           </button>
+                          )}
 
                         </div>
 
@@ -1624,10 +1676,11 @@ export default function Expense() {
         )}
 
       </section>
+      )}
 
       {/* UPLOAD / SCAN MODAL */}
 
-      {showUploadModal && (
+      {canCreateExpense && showUploadModal && (
         <div
           className="modal-overlay"
           onMouseDown={(event) => {
@@ -1879,7 +1932,7 @@ export default function Expense() {
                     </span>
 
                     <strong>
-                      Tesseract
+                      {ocrEngine}
                     </strong>
                   </div>
 

@@ -34,6 +34,15 @@ export default function Users() {
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [permissionCatalog, setPermissionCatalog] = useState({ groups: {}, roleDefaults: {} });
+  const [permissionCatalogLoading, setPermissionCatalogLoading] = useState(false);
+  const [customAccess, setCustomAccess] = useState(false);
+
+  const actor = (() => {
+    try { return JSON.parse(localStorage.getItem("user") || localStorage.getItem("currentUser") || "null"); }
+    catch { return null; }
+  })();
+  const isMainAdmin = Boolean(actor?.isMainAdmin);
 
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -71,6 +80,19 @@ export default function Users() {
 
   useEffect(() => {
     loadUsers();
+    if (isMainAdmin) {
+      setPermissionCatalogLoading(true);
+      axios.get(`${API_URL}/api/users/permission-catalog`, authConfig())
+        .then(({ data }) => setPermissionCatalog({
+          groups: data.groups || {},
+          roleDefaults: data.roleDefaults || {},
+        }))
+        .catch((err) => {
+          console.error("Unable to load permission catalog:", err);
+          setError(err.response?.data?.message || "Could not load module permissions.");
+        })
+        .finally(() => setPermissionCatalogLoading(false));
+    }
   }, []);
 
   const submit = async (e) => {
@@ -80,13 +102,21 @@ export default function Users() {
     setError("");
 
     try {
+      if (isMainAdmin && customAccess && Object.keys(permissionCatalog.groups || {}).length === 0) {
+        throw new Error(permissionCatalogLoading ? "Module permissions are still loading. Please try again." : "Module permissions could not be loaded. Refresh the page and try again.");
+      }
       setSaving(true);
 
-      if (editingId) {
-        const payload = {
-          ...form,
-        };
+      const payload = { ...form };
+      if (isMainAdmin) {
+        payload.permissionsCustomized = customAccess;
+        payload.permissions = customAccess ? (form.permissions || []) : [];
+      } else {
+        delete payload.permissions;
+        delete payload.permissionsCustomized;
+      }
 
+      if (editingId) {
         if (!payload.password) {
           delete payload.password;
         }
@@ -103,7 +133,7 @@ export default function Users() {
       } else {
         await axios.post(
           `${API_URL}/api/users`,
-          form,
+          payload,
           authConfig()
         );
 
@@ -113,6 +143,7 @@ export default function Users() {
       }
 
       setForm(emptyForm);
+      setCustomAccess(false);
       setEditingId(null);
 
       await loadUsers();
@@ -136,7 +167,9 @@ export default function Users() {
       password: "",
       role: user.role || "Employee",
       isActive: user.isActive !== false,
+      permissions: Array.isArray(user.permissions) ? user.permissions : [],
     });
+    setCustomAccess(Boolean(user.permissionsCustomized));
 
     setMessage("");
     setError("");
@@ -144,6 +177,7 @@ export default function Users() {
 
   const cancel = () => {
     setEditingId(null);
+    setCustomAccess(false);
     setForm(emptyForm);
     setMessage("");
     setError("");
@@ -309,12 +343,14 @@ export default function Users() {
 
               <select
                 value={form.role}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    role: e.target.value,
-                  })
-                }
+                onChange={(e) => {
+                  const nextRole = e.target.value;
+                  setForm((previous) => ({
+                    ...previous,
+                    role: nextRole,
+                    ...(customAccess ? { permissions: permissionCatalog.roleDefaults?.[nextRole] || [] } : {}),
+                  }));
+                }}
                 style={{
                   padding: 11,
                   border:
@@ -322,17 +358,13 @@ export default function Users() {
                   borderRadius: 10,
                 }}
               >
-                <option value="Employee">
-                  Employee
-                </option>
-
-                <option value="Manager">
-                  Manager
-                </option>
-
-                <option value="Admin">
-                  Admin
-                </option>
+                {[
+                  "Employee", "Manager", "HR", "BM", "HO", "Accountant",
+                  "Sales", "Purchase", "Store",
+                  ...(isMainAdmin ? ["Admin"] : []),
+                ].map((role) => (
+                  <option value={role} key={role}>{role}</option>
+                ))}
               </select>
             </label>
 
@@ -363,6 +395,58 @@ export default function Users() {
               </label>
             )}
           </div>
+
+          {isMainAdmin && (
+            <section style={{ marginTop: 20, padding: 16, border: "1px solid #eaecf0", borderRadius: 12, background: "#fcfcfd" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 10, fontWeight: 700, marginBottom: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={customAccess}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setCustomAccess(enabled);
+                    setForm((previous) => ({
+                      ...previous,
+                      permissions: enabled ? (permissionCatalog.roleDefaults?.[previous.role] || []) : [],
+                    }));
+                  }}
+                />
+                Set individual module access for this user
+              </label>
+              <p style={{ margin: "0 0 14px", color: "#667085", fontSize: 12, lineHeight: 1.5 }}>
+                When enabled, only the selected permissions are available. Leaving it disabled uses the role's default access.
+              </p>
+              {customAccess && permissionCatalogLoading && (
+                <p style={{ color: "#667085", fontSize: 13 }}>Loading module permissions...</p>
+              )}
+              {customAccess && !permissionCatalogLoading && (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(230px,1fr))", gap: 12 }}>
+                  {Object.entries(permissionCatalog.groups || {}).map(([module, items]) => (
+                    <div key={module} style={{ background: "#fff", border: "1px solid #eaecf0", borderRadius: 10, padding: 12 }}>
+                      <strong style={{ display: "block", textTransform: "capitalize", marginBottom: 8 }}>{module}</strong>
+                      <div style={{ display: "grid", gap: 7 }}>
+                        {items.map((item) => (
+                          <label key={item.key} style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 12, color: "#344054" }}>
+                            <input
+                              type="checkbox"
+                              checked={(form.permissions || []).includes(item.key)}
+                              onChange={(e) => setForm((previous) => {
+                                const current = new Set(previous.permissions || []);
+                                if (e.target.checked) current.add(item.key);
+                                else current.delete(item.key);
+                                return { ...previous, permissions: Array.from(current) };
+                              })}
+                            />
+                            <span>{item.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
 
           <div
             style={{

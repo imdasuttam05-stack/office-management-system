@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { hasPermission, hasAnyPermission } from "../lib/permissions.js";
 
 const API_URL =
   import.meta.env.VITE_API_URL ||
@@ -164,7 +165,7 @@ export default function Dashboard() {
 
       const token = getToken();
 
-      if (!token) {
+      if (!token || !hasPermission(getStoredUser(), "expense.view")) {
         setLoading(false);
         return;
       }
@@ -258,7 +259,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [user]);
 
   /* =======================================================
      USER NAME / ROLE
@@ -274,9 +275,8 @@ export default function Dashboard() {
     user?.role ||
     "Employee";
 
-  const isAdmin =
-    String(userRole).toLowerCase() ===
-    "admin";
+  const can = (permission) => hasPermission(user, permission);
+  const canAny = (permissions) => hasAnyPermission(user, permissions);
 
   /* =======================================================
      NAVIGATION
@@ -396,6 +396,7 @@ export default function Dashboard() {
             MAIN
         ================================================= */}
 
+        {canAny(["dashboard.view", "expense.view", "expense.create", "expense.approve", "payroll.edit", "accounts.view"]) && (
         <div className="sidebar-section">
           <div className="sidebar-heading">
             MAIN
@@ -403,6 +404,7 @@ export default function Dashboard() {
 
           <div className="sidebar-nav">
 
+            {can("dashboard.view") && (
             <button
               type="button"
               className="side-item"
@@ -416,7 +418,9 @@ export default function Dashboard() {
                 Dashboard
               </span>
             </button>
+            )}
 
+            {canAny(["expense.view", "expense.create"]) && (
             <button
               type="button"
               className="side-item"
@@ -430,7 +434,9 @@ export default function Dashboard() {
                 Expenses
               </span>
             </button>
+            )}
 
+            {canAny(["expense.approve", "payroll.edit"]) && (
             <button
               type="button"
               className="side-item"
@@ -444,7 +450,9 @@ export default function Dashboard() {
                 Approvals
               </span>
             </button>
+            )}
 
+            {can("accounts.view") && (
             <button
               type="button"
               className="side-item"
@@ -458,14 +466,54 @@ export default function Dashboard() {
                 Accounts
               </span>
             </button>
+            )}
 
           </div>
         </div>
+        )}
+
+        {/* =================================================
+            BUSINESS OPERATIONS
+        ================================================= */}
+
+        {canAny(["purchase.view", "purchase.create", "stock.view", "manufacturing.view", "manufacturing.jobOrder", "sales.view", "sales.create"]) && (
+          <div className="sidebar-section">
+            <div className="sidebar-heading">BUSINESS OPERATIONS</div>
+            <div className="sidebar-nav">
+              {canAny(["purchase.view", "purchase.create"]) && (
+                <button type="button" className="side-item" onClick={() => goTo("/raw-material-purchase")}>
+                  <Icon>▣</Icon><span className="side-label">Raw Material Purchase</span>
+                </button>
+              )}
+              {can("stock.view") && (
+                <button type="button" className="side-item" onClick={() => goTo("/inventory-masters")}>
+                  <Icon>▦</Icon><span className="side-label">Inventory Masters</span>
+                </button>
+              )}
+              {can("stock.view") && (
+                <button type="button" className="side-item" onClick={() => goTo("/inventory")}>
+                  <Icon>▤</Icon><span className="side-label">Inventory / Stock</span>
+                </button>
+              )}
+              {canAny(["manufacturing.view", "manufacturing.jobOrder", "manufacturing.production"]) && (
+                <button type="button" className="side-item" onClick={() => goTo("/manufacturing")}>
+                  <Icon>⚙</Icon><span className="side-label">Manufacturing</span>
+                </button>
+              )}
+              {canAny(["sales.view", "sales.create"]) && (
+                <button type="button" className="side-item" onClick={() => goTo("/sales")}>
+                  <Icon>₹</Icon><span className="side-label">Sales</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* =================================================
             HR MANAGEMENT
         ================================================= */}
 
+        {canAny(["employees.view", "attendance.view", "leave.view"]) && (
         <div className="sidebar-section">
 
           <div className="sidebar-heading">
@@ -474,6 +522,7 @@ export default function Dashboard() {
 
           <div className="sidebar-nav">
 
+            {can("employees.view") && (
             <button
               type="button"
               className="side-item"
@@ -487,7 +536,9 @@ export default function Dashboard() {
                 Employees
               </span>
             </button>
+            )}
 
+            {can("attendance.view") && (
             <button
               type="button"
               className="side-item"
@@ -501,7 +552,9 @@ export default function Dashboard() {
                 Attendance
               </span>
             </button>
+            )}
 
+            {can("leave.view") && (
             <button
               type="button"
               className="side-item"
@@ -515,42 +568,39 @@ export default function Dashboard() {
                 Leave Management
               </span>
             </button>
+            )}
 
-            <button
-              type="button"
-              className="side-item"
-              onClick={() =>
-                goTo("/holidays")
-              }
-            >
-              <Icon>▦</Icon>
+            {can("attendance.view") && (
+              <>
+                <button
+                  type="button"
+                  className="side-item"
+                  onClick={() => goTo("/holidays")}
+                >
+                  <Icon>▦</Icon>
+                  <span className="side-label">Holiday Calendar</span>
+                </button>
 
-              <span className="side-label">
-                Holiday Calendar
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className="side-item"
-              onClick={() =>
-                goTo("/shifts")
-              }
-            >
-              <Icon>◷</Icon>
-
-              <span className="side-label">
-                Shift Management
-              </span>
-            </button>
+                <button
+                  type="button"
+                  className="side-item"
+                  onClick={() => goTo("/shifts")}
+                >
+                  <Icon>◷</Icon>
+                  <span className="side-label">Shift Management</span>
+                </button>
+              </>
+            )}
 
           </div>
         </div>
+        )}
 
         {/* =================================================
             REPORTS
         ================================================= */}
 
+        {can("reports.view") && (
         <div className="sidebar-section">
 
           <div className="sidebar-heading">
@@ -591,21 +641,12 @@ export default function Dashboard() {
               </span>
             </button>
 
-            <button
-              type="button"
-              className="side-item"
-              onClick={() =>
-                goTo(
-                  "/reports/salary"
-                )
-              }
-            >
-              <Icon>₹</Icon>
-
-              <span className="side-label">
-                Salary Reports
-              </span>
-            </button>
+            {can("payroll.view") && (
+              <button type="button" className="side-item" onClick={() => goTo("/reports/salary")}>
+                <Icon>₹</Icon>
+                <span className="side-label">Salary Reports</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -637,11 +678,13 @@ export default function Dashboard() {
 
           </div>
         </div>
+        )}
 
         {/* =================================================
             PAYROLL
         ================================================= */}
 
+        {can("payroll.view") && (
         <div className="sidebar-section">
 
           <div className="sidebar-heading">
@@ -680,11 +723,13 @@ export default function Dashboard() {
 
           </div>
         </div>
+        )}
 
         {/* =================================================
             ADMINISTRATION
         ================================================= */}
 
+        {canAny(["users.view", "security.audit", "security.sessions"]) && (
         <div className="sidebar-section">
 
           <div className="sidebar-heading">
@@ -693,7 +738,7 @@ export default function Dashboard() {
 
           <div className="sidebar-nav">
 
-            {isAdmin && (
+            {can("users.view") && (
               <button
                 type="button"
                 className="side-item admin-item"
@@ -709,6 +754,7 @@ export default function Dashboard() {
               </button>
             )}
 
+            {canAny(["security.audit", "security.sessions"]) && (
             <button
               type="button"
               className="side-item"
@@ -722,9 +768,11 @@ export default function Dashboard() {
                 Security
               </span>
             </button>
+            )}
 
           </div>
         </div>
+        )}
 
         {/* =================================================
             SIDEBAR LOGOUT
@@ -854,6 +902,7 @@ export default function Dashboard() {
 
         <section className="stats-grid">
 
+          {can("expense.view") && (
           <div className="stat-card">
 
             <div className="stat-icon">
@@ -881,7 +930,9 @@ export default function Dashboard() {
             </div>
 
           </div>
+          )}
 
+          {canAny(["expense.approve", "payroll.edit"]) && (
           <div className="stat-card">
 
             <div className="stat-icon">
@@ -905,7 +956,9 @@ export default function Dashboard() {
             </div>
 
           </div>
+          )}
 
+          {can("employees.view") && (
           <div
             className="stat-card clickable"
             onClick={() =>
@@ -934,7 +987,9 @@ export default function Dashboard() {
             </div>
 
           </div>
+          )}
 
+          {canAny(["reports.view", "attendance.view", "leave.view", "payroll.view"]) && (
           <div className="stat-card">
 
             <div className="stat-icon">
@@ -958,6 +1013,7 @@ export default function Dashboard() {
             </div>
 
           </div>
+          )}
 
         </section>
 
@@ -1001,7 +1057,7 @@ export default function Dashboard() {
           <div className="modules-grid">
 
             {/* Expenses */}
-
+            {canAny(["expense.view", "expense.create"]) && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1026,9 +1082,10 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
             {/* Approvals */}
-
+            {canAny(["expense.approve", "payroll.edit"]) && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1053,9 +1110,10 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
             {/* Employees */}
-
+            {can("employees.view") && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1080,9 +1138,10 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
             {/* Attendance */}
-
+            {can("attendance.view") && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1107,9 +1166,10 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
             {/* Leave */}
-
+            {can("leave.view") && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1134,9 +1194,10 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
             {/* Holidays */}
-
+            {can("attendance.view") && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1161,9 +1222,10 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
             {/* Salary */}
-
+            {can("payroll.view") && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1188,9 +1250,10 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
             {/* Salary Slip */}
-
+            {can("payroll.view") && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1215,9 +1278,47 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
+
+            {/* Business operations */}
+            {canAny(["purchase.view", "purchase.create"]) && (
+              <div className="module-card clickable" onClick={() => goTo("/raw-material-purchase")}>
+                <div className="module-icon expense">▣</div>
+                <div><h3>Raw Material Purchase</h3><p>Purchase entries and register</p></div>
+                <span className="card-arrow">→</span>
+              </div>
+            )}
+            {can("stock.view") && (
+              <div className="module-card clickable" onClick={() => goTo("/inventory")}>
+                <div className="module-icon employees">▦</div>
+                <div><h3>Inventory / Stock</h3><p>View stock and inventory</p></div>
+                <span className="card-arrow">→</span>
+              </div>
+            )}
+            {canAny(["manufacturing.view", "manufacturing.jobOrder", "manufacturing.production"]) && (
+              <div className="module-card clickable" onClick={() => goTo("/manufacturing")}>
+                <div className="module-icon attendance">⚙</div>
+                <div><h3>Manufacturing</h3><p>Job orders and production</p></div>
+                <span className="card-arrow">→</span>
+              </div>
+            )}
+            {canAny(["sales.view", "sales.create"]) && (
+              <div className="module-card clickable" onClick={() => goTo("/sales")}>
+                <div className="module-icon payroll">₹</div>
+                <div><h3>Sales</h3><p>Sales vouchers and register</p></div>
+                <span className="card-arrow">→</span>
+              </div>
+            )}
+            {can("accounts.view") && (
+              <div className="module-card clickable" onClick={() => goTo("/accounts")}>
+                <div className="module-icon payroll">₹</div>
+                <div><h3>Accounts</h3><p>Masters, ledgers and vouchers</p></div>
+                <span className="card-arrow">→</span>
+              </div>
+            )}
 
             {/* Reports */}
-
+            {can("reports.view") && (
             <div
               className="module-card clickable"
               onClick={() =>
@@ -1242,6 +1343,7 @@ export default function Dashboard() {
                 →
               </span>
             </div>
+            )}
 
           </div>
         </section>
@@ -1250,6 +1352,7 @@ export default function Dashboard() {
             ATTENDANCE / HR PREVIEW
         ================================================= */}
 
+        {canAny(["attendance.view", "leave.view", "payroll.view"]) && (
         <section className="attendance-preview">
 
           <div className="attendance-preview-header">
@@ -1349,6 +1452,7 @@ export default function Dashboard() {
           </div>
 
         </section>
+        )}
 
       </main>
 
