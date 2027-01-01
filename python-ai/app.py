@@ -1,17 +1,26 @@
 import hmac
+from io import BytesIO
 import logging
 import os
 import tempfile
 import time
 from pathlib import Path
 
+import fitz
+from PIL import Image, ImageOps
+
 import pytesseract
 from flask import Flask, jsonify, request
-from ocr import extract_text, extract_with_gemini
+from ocr import (
+    extract_text,
+    extract_with_gemini,
+    extract_bank_transactions_with_gemini,
+    parse_bank_statement_fallback,
+)
 
 app = Flask(__name__)
 
-MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_FILE_SIZE = 15 * 1024 * 1024
 app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE
 
 OCR_API_SECRET = os.environ.get("OCR_API_SECRET", "").strip()
@@ -196,6 +205,108 @@ def ocr():
                 os.remove(temp_path)
             except OSError:
                 logger.warning("Could not remove temporary OCR image file")
+
+
+@app.route("/bank-statement", methods=["POST"])
+def bank_statement():
+    if not is_authorized():
+        return jsonify({"success": False, "error": "OCR service authentication failed."}), 401
+
+    if "file" not in request.files:
+        return jsonify({"success": False, "error": "No bank statement file uploaded."}), 400
+
+    uploaded_file = request.files["file"]
+    if not uploaded_file or not uploaded_file.filename:
+        return jsonify({"success": False, "error": "No file selected."}), 400
+
+    extension = Path(uploaded_file.filename).suffix.lower()
+    allowed = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".pdf"}
+    if extension not in allowed:
+        return jsonify({"success": False, "error": "Upload PDF, JPG, PNG, WEBP, BMP or TIFF."}), 400
+
+    try:
+        raw_bytes = uploaded_file.read()
+        if not raw_bytes:
+            return jsonify({"success": False, "error": "The uploaded file is empty."}), 400
+
+        document_text = ""
+        images = []
+        is_ledger = False
+        if extension == ".pdf":
+            document = fitz.open(stream=raw_bytes, filetype="pdf")
+            if document.page_count > 20:
+                return jsonify({"success": False, "error": "PDF contains more than 20 pages. Please upload a smaller date range."}), 400
+            page_texts = []
+            for page_index, page in enumerate(document):
+                page_text = page.get_text("text", sort=True).strip()
+                if page_text:
+                    page_texts.append(page_text)
+                else:
+                    pixmap = page.get_pixmap(matrix=fitz.Matrix(1.8, 1.8), alpha=False)
+                    image = Image.open(BytesIO(pixmap.tobytes("png"))).convert("RGB")
+                    images.append(image)
+            document.close()
+            document_text = "\n\n".join(page_texts)
+        else:
+            image = Image.open(BytesIO(raw_bytes))
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            images.append(image)
+
+        is_ledger = "ledger account" in document_text.lower()
+        ai_result = None
+        ai_warning = ""
+        try:
+            ai_result = extract_bank_transactions_with_gemini(document_text, images)
+        except Exception as ai_error:
+            logger.warning("Gemini statement reading unavailable; using text OCR/parser: %s", ai_error)
+            ai_warning = "AI statement reading was unavailable; local text extraction was used. Please verify every row."
+
+        if ai_result and isinstance(ai_result.get("transactions"), list):
+            transactions = ai_result["transactions"]
+            engine = ai_result.get("engine") or "Gemini"
+            raw_text = ai_result.get("text") or document_text
+        else:
+            if images:
+                text_blocks = []
+                for image in images:
+                    try:
+                        ocr_image = image.copy()
+                        # Enlarge thin statement rows/screenshots before local OCR.
+                        min_side = min(ocr_image.size)
+                        if min_side < 260:
+                            scale_up = min(4.0, 260 / max(min_side, 1))
+                            ocr_image = ocr_image.resize((max(1, round(ocr_image.width * scale_up)), max(1, round(ocr_image.height * scale_up))), Image.Resampling.LANCZOS)
+                        text_blocks.append(pytesseract.image_to_string(ocr_image, lang=OCR_LANG, config="--oem 1 --psm 6"))
+                    except Exception:
+                        text_blocks.append("")
+                extracted_image_text = "\n".join(text_blocks).strip()
+                if extracted_image_text:
+                    document_text = (document_text + "\n\n" + extracted_image_text).strip()
+            transactions = parse_bank_statement_fallback(document_text)
+            engine = "PDF text extraction / Tesseract fallback"
+            raw_text = document_text
+
+        # Do not turn party ledger sales/invoice rows into outgoing bank payments.
+        if is_ledger:
+            for row in transactions:
+                voucher_type = str(row.get("voucherType") or "").lower()
+                if voucher_type in ("sales", "purchase", "credit note", "debit note"):
+                    row["kind"] = "ledger_entry"
+                elif voucher_type == "receipt":
+                    row["kind"] = "receipt"
+                    row["direction"] = "credit"
+
+        return jsonify({
+            "success": True,
+            "transactions": transactions[:1500],
+            "text": str(raw_text or "")[:50000],
+            "engine": engine,
+            "warning": ai_warning,
+            "documentType": "ledger" if is_ledger else "bank_statement_or_transaction_image",
+        }), 200
+    except Exception as error:
+        logger.exception("Bank statement import failed")
+        return jsonify({"success": False, "error": "Unable to read this file. Try a clearer PDF, JPG or PNG."}), 500
 
 
 @app.errorhandler(413)

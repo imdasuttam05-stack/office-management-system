@@ -3,3 +3,4 @@ flask-cors==6.0.1
 pytesseract==0.3.13
 Pillow==11.3.0
 gunicorn==23.0.0
+PyMuPDF==1.26.7
