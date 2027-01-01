@@ -1252,11 +1252,31 @@ export const recordExpensePayment = async (req, res) => {
       });
     }
 
+    const paymentReference = cleanString(body.reference, 150);
+    if (paymentReference) {
+      const referencePattern = `^${escapeRegex(paymentReference)}$`;
+      const duplicateReference = await Expense.findOne({
+        _id: { $ne: expense._id },
+        isDeleted: false,
+        "paymentEntries.reference": { $regex: referencePattern, $options: "i" },
+      }).select("_id payeeName").lean();
+      const repeatedOnSameExpense = (expense.paymentEntries || []).some((entry) =>
+        String(entry.reference || "").trim().toLowerCase() === paymentReference.toLowerCase()
+      );
+      if (duplicateReference || repeatedOnSameExpense) {
+        return res.status(409).json({
+          success: false,
+          code: "DUPLICATE_PAYMENT_REFERENCE",
+          message: "This transaction reference has already been recorded. Please check the imported bank row before saving again.",
+        });
+      }
+    }
+
     expense.paymentEntries.push({
       paymentDate,
       amount: paymentAmount,
       paymentMode,
-      reference: cleanString(body.reference, 150),
+      reference: paymentReference,
       remarks: cleanString(body.remarks, 1000),
       recordedBy: req.user._id,
       recordedAt: new Date(),
@@ -1278,6 +1298,182 @@ export const recordExpensePayment = async (req, res) => {
     return res.status(500).json({ success: false, message: "Unable to record expense payment." });
   }
 };
+
+
+
+/* =========================================================
+   PAYMENT IMPORT PREVIEW (EXCEL / CSV)
+   This endpoint only reads and previews rows. It never posts a payment.
+========================================================= */
+
+function paymentImportHeaderKey(value) {
+  return String(value ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function findPaymentImportColumn(headers, aliases) {
+  const wanted = new Set(aliases.map(paymentImportHeaderKey));
+  return headers.findIndex((value) => wanted.has(paymentImportHeaderKey(value)));
+}
+
+function parsePaymentImportMoney(value) {
+  if (value === null || value === undefined || value === "") return 0;
+  if (typeof value === "number") return Number.isFinite(value) ? Math.round(value * 100) / 100 : 0;
+  const raw = String(value).replace(/[₹,\s]/g, "").replace(/\((.*)\)/, "-$1").replace(/[^0-9.-]/g, "");
+  const amount = Number(raw);
+  return Number.isFinite(amount) ? Math.round(amount * 100) / 100 : 0;
+}
+
+function parsePaymentImportDate(value) {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const parsed = XLSX.SSF.parse_date_code(value);
+    if (parsed) return `${parsed.y}-${String(parsed.m).padStart(2, "0")}-${String(parsed.d).padStart(2, "0")}`;
+  }
+  const raw = String(value ?? "").trim();
+  if (!raw) return "";
+  let match = raw.match(/^(\d{1,2})[-\s]([A-Za-z]{3})[-\s](\d{2,4})$/);
+  if (match) {
+    const monthIndex = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"].indexOf(match[2].slice(0, 3).toLowerCase());
+    let year = Number(match[3]);
+    if (year < 100) year += year < 70 ? 2000 : 1900;
+    if (monthIndex >= 0) return `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(Number(match[1])).padStart(2, "0")}`;
+  }
+  match = raw.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
+  if (match) {
+    let year = Number(match[3]);
+    if (year < 100) year += year < 70 ? 2000 : 1900;
+    const day = Number(match[1]);
+    const month = Number(match[2]);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day) return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return "";
+  return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
+}
+
+function inferImportedPaymentMode(modeText, description) {
+  const text = `${modeText || ""} ${description || ""}`.toLowerCase();
+  if (/upi|gpay|google pay|phonepe|paytm/.test(text)) return "upi";
+  if (/neft|rtgs|imps|bank transfer|nach|ecs/.test(text)) return "bank_transfer";
+  if (/cheque|\bchq\b/.test(text)) return "cheque";
+  if (/cash/.test(text)) return "cash";
+  return "other";
+}
+
+export const previewExpensePaymentImport = async (req, res) => {
+  try {
+    if (!req.user?._id) return res.status(401).json({ success: false, message: "Authentication required." });
+    if (!req.file?.buffer) return res.status(400).json({ success: false, message: "Choose an Excel or CSV statement file first." });
+
+    const workbook = XLSX.read(req.file.buffer, { type: "buffer", cellDates: true });
+    if (!workbook.SheetNames.length) return res.status(400).json({ success: false, message: "The uploaded file does not contain a worksheet." });
+    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    const matrix = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null, blankrows: false });
+    let headerIndex = -1;
+    let columns = null;
+
+    for (let index = 0; index < Math.min(matrix.length, 20); index += 1) {
+      const headers = matrix[index] || [];
+      const date = findPaymentImportColumn(headers, ["Date", "Transaction Date", "Txn Date", "Tran Date", "Value Date", "Trans Date"]);
+      const amount = findPaymentImportColumn(headers, ["Amount", "Transaction Amount", "Txn Amount", "Withdrawal Amount", "Deposit Amount"]);
+      const debit = findPaymentImportColumn(headers, ["Debit", "Dr", "Withdrawal", "Withdrawals", "Withdrawal Amt", "Withdrawal Amount", "Paid Out", "Debit Amount"]);
+      const credit = findPaymentImportColumn(headers, ["Credit", "Cr", "Deposit", "Deposits", "Deposit Amt", "Deposit Amount", "Paid In", "Credit Amount"]);
+      const description = findPaymentImportColumn(headers, ["Description", "Narration", "Narration / Particulars", "Particulars", "Transaction Details", "Remarks", "Details"]);
+      if (date >= 0 && (amount >= 0 || debit >= 0 || credit >= 0) && (description >= 0 || debit >= 0 || credit >= 0)) {
+        headerIndex = index;
+        columns = {
+          date,
+          time: findPaymentImportColumn(headers, ["Time", "Transaction Time", "Txn Time"]),
+          description,
+          mode: findPaymentImportColumn(headers, ["Mode", "Type", "Channel", "Transaction Type", "Payment Mode"]),
+          reference: findPaymentImportColumn(headers, ["UTR", "UTR No", "RRN", "Reference", "Reference No", "Transaction Reference", "Transaction ID", "Txn ID", "UPI Ref", "UPI Transaction ID"]),
+          payee: findPaymentImportColumn(headers, ["Payee", "Beneficiary", "Counterparty", "Party Name", "Recipient", "Paid To"]),
+          amount,
+          debit,
+          credit,
+          direction: findPaymentImportColumn(headers, ["Dr Cr", "Debit Credit", "Direction", "Transaction Direction"]),
+        };
+        break;
+      }
+    }
+
+    if (!columns) {
+      return res.status(400).json({
+        success: false,
+        message: "Statement columns were not recognised. Include Date plus Amount or Debit/Credit, and preferably Narration/Description and UTR/Reference.",
+      });
+    }
+
+    const transactions = [];
+    for (let rowIndex = headerIndex + 1; rowIndex < matrix.length && transactions.length < 1500; rowIndex += 1) {
+      const row = matrix[rowIndex] || [];
+      if (!row.some((value) => value !== null && value !== undefined && String(value).trim() !== "")) continue;
+      const date = parsePaymentImportDate(row[columns.date]);
+      const description = String(columns.description >= 0 ? row[columns.description] ?? "" : "").trim().slice(0, 1000);
+      const modeText = String(columns.mode >= 0 ? row[columns.mode] ?? "" : "").trim();
+      const rawDirection = String(columns.direction >= 0 ? row[columns.direction] ?? "" : "").trim().toLowerCase();
+      const debitValue = columns.debit >= 0 ? parsePaymentImportMoney(row[columns.debit]) : 0;
+      const creditValue = columns.credit >= 0 ? parsePaymentImportMoney(row[columns.credit]) : 0;
+      let amount = 0;
+      let direction = "unknown";
+      if (debitValue > 0) { amount = debitValue; direction = "debit"; }
+      else if (creditValue > 0) { amount = creditValue; direction = "credit"; }
+      else if (columns.amount >= 0) amount = Math.abs(parsePaymentImportMoney(row[columns.amount]));
+
+      if (direction === "unknown") {
+        if (/debit|withdrawal|\bdr\b|paid out/.test(rawDirection) || /upi\s*pay|paid to|debit|dr\b/i.test(`${rawDirection} ${modeText} ${description}`)) direction = "debit";
+        else if (/credit|deposit|\bcr\b|paid in/.test(rawDirection) || /upi\s*received|received from|credit|cr\b/i.test(`${rawDirection} ${modeText} ${description}`)) direction = "credit";
+      }
+      const voucherType = modeText.toLowerCase();
+      let kind = "bank_transaction";
+      if (/opening balance|closing balance|brought forward|carried forward|subtotal|grand total/i.test(description)) kind = "balance";
+      else if (/^receipt$/.test(voucherType)) { kind = "receipt"; if (direction === "unknown") direction = "credit"; }
+      else if (/^sales$|^purchase$|credit note|debit note/.test(voucherType)) kind = "ledger_entry";
+      if (!date || amount <= 0 || kind === "balance") continue;
+
+      const rawTimeValue = columns.time >= 0 ? row[columns.time] : "";
+      const timeValue = String(rawTimeValue ?? "").trim();
+      const timeMatch = timeValue.match(/(?:^|\s)([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?/);
+      let time = timeMatch ? `${String(Number(timeMatch[1])).padStart(2, "0")}:${timeMatch[2]}:${timeMatch[3] || "00"}` : "";
+      if (!time && typeof rawTimeValue === "number" && Number.isFinite(rawTimeValue)) {
+        const totalSeconds = Math.round((rawTimeValue % 1) * 86400) % 86400;
+        const hours = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+        time = `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+      }
+      transactions.push({
+        id: `excel-${rowIndex + 1}`,
+        sourceRow: rowIndex + 1,
+        date,
+        time,
+        description,
+        payeeName: String(columns.payee >= 0 ? row[columns.payee] ?? "" : "").trim().slice(0, 150),
+        paymentMode: inferImportedPaymentMode(modeText, description),
+        reference: String(columns.reference >= 0 ? row[columns.reference] ?? "" : "").trim().slice(0, 150),
+        amount,
+        direction,
+        kind,
+        voucherType: modeText.slice(0, 40),
+        confidence: 95,
+        sourceLine: description,
+      });
+    }
+
+    if (!transactions.length) {
+      return res.status(400).json({ success: false, message: "No transaction rows with a valid date and amount were found in this file." });
+    }
+
+    return res.status(200).json({ success: true, transactions, engine: "Excel / CSV Reader", documentType: "bank_statement" });
+  } catch (error) {
+    console.error("EXPENSE PAYMENT IMPORT PREVIEW ERROR:", error?.stack || error?.message || error);
+    return res.status(400).json({ success: false, message: error?.message || "Unable to read the uploaded statement file." });
+  }
+};
+
 
 /* =========================================================
    FILTERED EXPENSE REPORT EXPORT (EXCEL)

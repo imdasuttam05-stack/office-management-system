@@ -1,4 +1,5 @@
 import express from "express";
+import multer from "multer";
 
 import {
   createExpense,
@@ -12,6 +13,7 @@ import {
   createExpenseNature,
   exportExpenseReportExcel,
   recordExpensePayment,
+  previewExpensePaymentImport,
 } from "../controllers/expenseController.js";
 
 import auth from "../middleware/auth.js";
@@ -19,6 +21,28 @@ import requireCompanyContext from "../middleware/companyContext.js";
 import requirePermission from "../middleware/permission.js";
 
 const router = express.Router();
+
+const paymentStatementUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+  fileFilter(_req, file, callback) {
+    const fileName = String(file.originalname || "").toLowerCase();
+    if (!/\.(xlsx|xls|csv)$/.test(fileName)) {
+      return callback(new Error("Upload an .xlsx, .xls or .csv statement file."));
+    }
+    return callback(null, true);
+  },
+});
+
+function handlePaymentStatementUpload(req, res, next) {
+  paymentStatementUpload.single("file")(req, res, (error) => {
+    if (!error) return next();
+    if (error.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ success: false, message: "Statement file is too large. Maximum size is 15 MB." });
+    }
+    return res.status(400).json({ success: false, message: error.message || "Statement upload failed." });
+  });
+}
 router.use(auth, requireCompanyContext);
 
 function requireExpenseAdmin(req, res, next) {
@@ -82,6 +106,13 @@ router.delete(
   deleteExpense
 );
 
+
+router.post(
+  "/payment-import/preview",
+  requirePermission("expense.payment", "expense.approve"),
+  handlePaymentStatementUpload,
+  previewExpensePaymentImport
+);
 
 router.patch(
   "/:id/payment",

@@ -348,3 +348,59 @@ export const processOcr = async (req, res) => {
     });
   }
 };
+
+
+export const processBankStatementOcr = async (req, res) => {
+  const config = getOcrConfig();
+  if (config.error) {
+    return res.status(config.error.status).json({ success: false, code: config.error.code, message: config.error.message });
+  }
+  if (!req.file?.buffer) {
+    return res.status(400).json({ success: false, code: "STATEMENT_FILE_REQUIRED", message: "Please upload a bank statement file." });
+  }
+
+  const allowedTypes = new Set(["application/pdf", "image/jpeg", "image/png", "image/webp", "image/bmp", "image/tiff"]);
+  if (!allowedTypes.has(req.file.mimetype)) {
+    return res.status(400).json({ success: false, code: "STATEMENT_UNSUPPORTED_FILE", message: "Upload PDF, JPG, PNG, WEBP, BMP or TIFF." });
+  }
+
+  try {
+    const formData = new FormData();
+    const blob = new Blob([req.file.buffer], { type: req.file.mimetype });
+    const safeName = String(req.file.originalname || "statement")
+      .replace(/[\\/\r\n\0]/g, "_")
+      .slice(0, 150);
+    formData.append("file", blob, safeName || "statement");
+
+    const statementUrl = config.url.replace(/\/ocr(?:\?.*)?$/, "/bank-statement");
+    const response = await fetchWithTimeout(statementUrl, {
+      method: "POST",
+      headers: { "X-OCR-SECRET": config.secret, Accept: "application/json" },
+      body: formData,
+    }, OCR_REQUEST_TIMEOUT_MS);
+    const data = await readJsonSafely(response);
+    if (!response.ok) {
+      return res.status(response.status >= 500 ? 503 : response.status).json({
+        success: false,
+        code: "BANK_STATEMENT_READ_FAILED",
+        message: data.error || data.message || "Unable to read the uploaded statement.",
+      });
+    }
+    return res.status(200).json({
+      success: true,
+      transactions: Array.isArray(data.transactions) ? data.transactions.slice(0, 1500) : [],
+      text: typeof data.text === "string" ? data.text.slice(0, 50000) : "",
+      engine: typeof data.engine === "string" ? data.engine : "Statement Reader",
+      warning: typeof data.warning === "string" ? data.warning : "",
+      documentType: typeof data.documentType === "string" ? data.documentType : "unknown",
+    });
+  } catch (error) {
+    const timedOut = error?.name === "AbortError";
+    console.error("BANK STATEMENT OCR PROXY ERROR:", timedOut ? "request timed out" : error?.message || error);
+    return res.status(timedOut ? 504 : 503).json({
+      success: false,
+      code: timedOut ? "STATEMENT_OCR_TIMEOUT" : "STATEMENT_OCR_UNAVAILABLE",
+      message: timedOut ? "Statement reading timed out. Try a smaller file or fewer PDF pages." : "The OCR service is unavailable. Check the Python OCR Render service and shared OCR_API_SECRET.",
+    });
+  }
+};
