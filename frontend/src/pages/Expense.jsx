@@ -174,6 +174,11 @@ export default function Expense() {
   });
   const [savingPayment, setSavingPayment] = useState(false);
   const [paymentDocumentExpense, setPaymentDocumentExpense] = useState(null);
+  const [paymentImportRows, setPaymentImportRows] = useState([]);
+  const [paymentImportFileName, setPaymentImportFileName] = useState("");
+  const [paymentImportLoading, setPaymentImportLoading] = useState(false);
+  const [paymentImportEngine, setPaymentImportEngine] = useState("");
+  const [paymentImportWarning, setPaymentImportWarning] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [loadingExpenses, setLoadingExpenses] = useState(false);
@@ -197,6 +202,7 @@ export default function Expense() {
 
   const fileInputRef = useRef(null);
   const cameraInputRef = useRef(null);
+  const paymentImportInputRef = useRef(null);
 
   /* =========================================================
      LOAD
@@ -1085,6 +1091,178 @@ export default function Expense() {
       expenseId: event.target.value,
       amount: expense ? getExpenseDue(expense).toFixed(2) : "",
     }));
+  }
+
+  function suggestPaymentExpenseForImportedRow(transaction) {
+    if (transaction?.kind !== "bank_transaction" || transaction?.direction !== "debit") return "";
+    const amount = Number(transaction.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) return "";
+
+    const candidates = pendingPaymentExpenses.filter((expense) => getExpenseDue(expense) + 0.009 >= amount);
+    if (!candidates.length) return "";
+    const transactionDate = transaction.date ? new Date(`${transaction.date}T00:00:00`) : null;
+    const dateDistance = (expense) => {
+      const expenseDate = new Date(expense.date);
+      if (!transactionDate || Number.isNaN(transactionDate.getTime()) || Number.isNaN(expenseDate.getTime())) return Infinity;
+      return Math.abs(transactionDate.getTime() - expenseDate.getTime()) / 86400000;
+    };
+
+    const reference = String(transaction.reference || "").trim().toLowerCase();
+    if (reference) {
+      const referenceMatches = candidates.filter((expense) => String(expense.gpayNo || "").trim().toLowerCase() === reference);
+      if (referenceMatches.length === 1) return referenceMatches[0]._id;
+    }
+
+    const exactAmount = candidates.filter((expense) => Math.abs(getExpenseDue(expense) - amount) <= 0.009);
+    const closeDate = exactAmount.filter((expense) => dateDistance(expense) <= 15);
+    if (closeDate.length === 1) return closeDate[0]._id;
+
+    const payee = String(transaction.payeeName || "").trim().toLowerCase();
+    if (payee) {
+      const payeeMatches = candidates.filter((expense) => {
+        const name = String(expense.payeeName || "").trim().toLowerCase();
+        return name && (name.includes(payee) || payee.includes(name));
+      });
+      if (payeeMatches.length === 1) return payeeMatches[0]._id;
+    }
+
+    return "";
+  }
+
+  function updateImportedPaymentRow(index, changes) {
+    setPaymentImportRows((previous) => previous.map((row, rowIndex) =>
+      rowIndex === index ? { ...row, ...changes } : row
+    ));
+  }
+
+  async function handlePaymentStatementFile(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const extension = String(file.name || "").split(".").pop().toLowerCase();
+    const spreadsheet = ["xlsx", "xls", "csv"].includes(extension);
+    const document = ["pdf", "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"].includes(extension);
+    if (!spreadsheet && !document) {
+      setError("Upload Excel, CSV, PDF, JPG, PNG, WEBP, BMP or TIFF statement file.");
+      event.target.value = "";
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError("Statement file must be smaller than 15 MB.");
+      event.target.value = "";
+      return;
+    }
+
+    const token = localStorage.getItem("token");
+    if (!token) {
+      setError("Your session has expired. Please login again.");
+      event.target.value = "";
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", file);
+    const apiBase = API_URL.replace(/\/$/, "");
+    const endpoint = spreadsheet ? "/api/expenses/payment-import/preview" : "/api/ocr/bank-statement";
+
+    try {
+      setPaymentImportLoading(true);
+      setPaymentImportFileName(file.name);
+      setPaymentImportRows([]);
+      setPaymentImportEngine("");
+      setPaymentImportWarning("");
+      setError("");
+      setMessage("");
+      const response = await fetch(apiBase + endpoint, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token },
+        body: formData,
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.message || data.error || "Unable to read the uploaded statement file.");
+      const rows = (Array.isArray(data.transactions) ? data.transactions : []).map((transaction, index) => {
+        const row = {
+          ...transaction,
+          id: transaction.id || `import-${index + 1}`,
+          date: String(transaction.date || "").slice(0, 10),
+          amount: Number(transaction.amount || 0),
+          direction: ["debit", "credit", "unknown"].includes(transaction.direction) ? transaction.direction : "unknown",
+          kind: transaction.kind || "unknown",
+          paymentMode: ["cash", "bank_transfer", "upi", "cheque", "other"].includes(transaction.paymentMode) ? transaction.paymentMode : "other",
+          expenseId: "",
+          recorded: false,
+        };
+        row.expenseId = suggestPaymentExpenseForImportedRow(row);
+        return row;
+      });
+      setPaymentImportRows(rows);
+      setPaymentImportEngine(data.engine || (spreadsheet ? "Excel / CSV Reader" : "Statement OCR"));
+      setPaymentImportWarning(data.warning || "");
+      if (!rows.length) throw new Error("No dated transaction rows were found in this file.");
+      setMessage(`${rows.length} transaction row(s) read. Verify debit/credit and select the matching expense before recording payment.`);
+    } catch (err) {
+      setError(err.message || "Unable to import this statement file.");
+    } finally {
+      setPaymentImportLoading(false);
+      event.target.value = "";
+    }
+  }
+
+  async function recordImportedPayment(row, rowIndex) {
+    if (!canRecordPayment) {
+      setError("You do not have permission to record expense payments.");
+      return;
+    }
+    if (row.kind !== "bank_transaction") {
+      setError("This row is a ledger entry or receipt, not an outgoing bank payment. It cannot be posted as an Expense Payment.");
+      return;
+    }
+    if (row.direction !== "debit") {
+      setError(row.direction === "credit" ? "This is an incoming/credit transaction. Only outgoing/debit transactions can pay an expense." : "Select Debit / Outgoing only after checking the original statement.");
+      return;
+    }
+    const selected = expenses.find((item) => item._id === row.expenseId);
+    if (!selected) {
+      setError("Select the expense voucher that this bank transaction pays.");
+      return;
+    }
+    const amount = Number(row.amount);
+    const due = getExpenseDue(selected);
+    if (!row.date || !Number.isFinite(amount) || amount <= 0 || amount > due + 0.009) {
+      setError(`Check transaction date and amount. The selected voucher due is ${formatAmount(due)}.`);
+      return;
+    }
+
+    updateImportedPaymentRow(rowIndex, { saving: true });
+    try {
+      setError("");
+      const response = await fetch(`${API_URL}/api/expenses/${selected._id}/payment`, {
+        method: "PATCH",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          paymentDate: row.date,
+          amount,
+          paymentMode: row.paymentMode || "other",
+          reference: row.reference || "",
+          remarks: `Imported from ${paymentImportFileName || "statement"}: ${row.description || "Bank statement transaction"}`.slice(0, 1000),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.message || "Unable to record imported payment.");
+      updateImportedPaymentRow(rowIndex, { saving: false, recorded: true, recordedExpenseId: selected._id });
+      setMessage(`Payment ${formatAmount(amount)} recorded for ${selected.payeeName || "selected expense"}.`);
+      await loadExpenses();
+    } catch (err) {
+      updateImportedPaymentRow(rowIndex, { saving: false });
+      setError(err.message || "Unable to record imported payment.");
+    }
+  }
+
+  function clearPaymentImport() {
+    setPaymentImportRows([]);
+    setPaymentImportFileName("");
+    setPaymentImportEngine("");
+    setPaymentImportWarning("");
+    if (paymentImportInputRef.current) paymentImportInputRef.current.value = "";
   }
 
   async function savePaymentEntry(event) {
@@ -2347,6 +2525,79 @@ export default function Expense() {
             <div><span>Pending Vouchers</span><strong>{pendingPaymentExpenses.length}</strong></div>
             <div><span>Total Amount Due</span><strong>{formatAmount(totalPaymentDue)}</strong></div>
             <div><span>Completed Vouchers</span><strong>{completedPaymentExpenses.length}</strong></div>
+          </div>
+
+          <div className="payment-import-panel">
+            <div className="payment-import-heading">
+              <div>
+                <h3>Import Bank / UPI Statement</h3>
+                <p>Upload Excel, CSV, PDF or a statement screenshot. The file is read into a preview; nothing is posted until you choose an expense and click Record Payment.</p>
+              </div>
+              {paymentImportRows.length > 0 && <button type="button" className="payment-import-clear" onClick={clearPaymentImport}>Clear Import</button>}
+            </div>
+            <div className="payment-import-upload-row">
+              <input
+                ref={paymentImportInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv,.pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff"
+                onChange={handlePaymentStatementFile}
+                disabled={paymentImportLoading}
+              />
+              {paymentImportLoading && <span className="payment-import-reading">Reading file and detecting transactions...</span>}
+            </div>
+            {paymentImportFileName && <div className="payment-import-meta"><strong>{paymentImportFileName}</strong>{paymentImportEngine && <span>Reader: {paymentImportEngine}</span>}</div>}
+            {paymentImportWarning && <div className="payment-import-warning">{paymentImportWarning}</div>}
+            {paymentImportRows.length > 0 && (
+              <>
+                <div className="payment-import-note">Review every row. Incoming credits and party-ledger invoice rows are shown for reference but cannot be posted as outgoing expense payments. Duplicate UTR/transaction references will be rejected.</div>
+                <div className="table-wrapper payment-import-table-wrap">
+                  <table className="payment-import-table">
+                    <thead>
+                      <tr><th>Date / Time</th><th>Description / Payee</th><th>Mode</th><th>UTR / Reference</th><th>Amount (₹)</th><th>Direction</th><th>Match Expense</th><th>Action</th></tr>
+                    </thead>
+                    <tbody>
+                      {paymentImportRows.map((row, index) => {
+                        const rowCanPost = row.kind === "bank_transaction" && row.direction === "debit" && !row.recorded;
+                        const compatibleExpenses = pendingPaymentExpenses.filter((expense) => getExpenseDue(expense) + 0.009 >= Number(row.amount || 0));
+                        return (
+                          <tr key={row.id || index} className={row.recorded ? "payment-import-recorded-row" : ""}>
+                            <td>
+                              <input type="date" value={row.date || ""} onChange={(event) => updateImportedPaymentRow(index, { date: event.target.value })} disabled={row.recorded} />
+                              {row.time && <small>{row.time}</small>}
+                            </td>
+                            <td className="payment-import-description-cell">
+                              <span>{row.description || row.payeeName || "-"}</span>
+                              {row.kind !== "bank_transaction" && <small>{row.kind === "receipt" ? "Incoming receipt - not an expense payment" : row.kind === "ledger_entry" ? "Party ledger entry - not a bank payment" : "Not confirmed as a bank payment"}</small>}
+                            </td>
+                            <td>{row.paymentMode === "upi" ? "UPI" : row.paymentMode === "bank_transfer" ? "Bank" : row.paymentMode === "cheque" ? "Cheque" : row.paymentMode === "cash" ? "Cash" : "Other"}</td>
+                            <td><input type="text" value={row.reference || ""} onChange={(event) => updateImportedPaymentRow(index, { reference: event.target.value })} disabled={row.recorded} /></td>
+                            <td><input type="number" min="0.01" step="0.01" value={row.amount || ""} onChange={(event) => updateImportedPaymentRow(index, { amount: event.target.value })} disabled={row.recorded} /></td>
+                            <td>
+                              <select value={row.direction || "unknown"} onChange={(event) => updateImportedPaymentRow(index, { direction: event.target.value })} disabled={row.recorded || row.kind === "ledger_entry" || row.kind === "receipt"}>
+                                <option value="unknown">Check</option><option value="debit">Debit / Outgoing</option><option value="credit">Credit / Incoming</option>
+                              </select>
+                            </td>
+                            <td>
+                              <select value={row.expenseId || ""} onChange={(event) => updateImportedPaymentRow(index, { expenseId: event.target.value })} disabled={row.recorded || !rowCanPost}>
+                                <option value="">Select pending expense</option>
+                                {compatibleExpenses.map((expense) => <option key={expense._id} value={expense._id}>{expense.payeeName} · {expense.natureOfExpense} · Due {formatAmount(getExpenseDue(expense))}</option>)}
+                              </select>
+                            </td>
+                            <td>
+                              {row.recorded ? <span className="payment-status completed">Recorded</span> : (
+                                <button type="button" className="payment-entry-action" disabled={!rowCanPost || !row.expenseId || row.saving} onClick={() => recordImportedPayment(row, index)}>
+                                  {row.saving ? "Saving..." : row.kind !== "bank_transaction" ? "Not a payment" : row.direction !== "debit" ? "Debit required" : "Record Payment"}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </div>
 
           <form className="payment-entry-form" onSubmit={savePaymentEntry}>
@@ -3635,6 +3886,26 @@ export default function Expense() {
         .payment-status.completed { background:#e6f5eb; border:1px solid #b9dec6; color:#176b3a; }
         .payment-entry-action { border:1px solid #b8d9d2; background:#eaf5f2; color:#21685f; padding:7px 9px; border-radius:3px; font-size:10px; font-weight:800; cursor:pointer; }
         .payment-entry-action:hover { background:#d7ece6; }
+        .payment-import-panel { border:1px solid #cbdce4; background:#f4f8fa; padding:16px; margin:14px 0 20px; }
+        .payment-import-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:14px; }
+        .payment-import-heading h3 { margin:0 0 5px; color:#17374c; font-size:14px; font-weight:800; }
+        .payment-import-heading p { margin:0; max-width:850px; color:#607986; font-size:11px; line-height:1.5; }
+        .payment-import-upload-row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:13px; }
+        .payment-import-upload-row input[type=file] { max-width:100%; padding:8px; border:1px solid #cbd8df; background:#fff; color:#29495b; font-size:11px; }
+        .payment-import-reading { color:#176b64; font-size:11px; font-weight:800; }
+        .payment-import-meta { display:flex; gap:14px; flex-wrap:wrap; margin-top:9px; color:#607986; font-size:10px; }
+        .payment-import-meta strong { color:#17374c; }
+        .payment-import-warning { margin-top:9px; padding:9px 11px; background:#fff5dc; border:1px solid #ecd79c; color:#74580a; font-size:11px; }
+        .payment-import-note { margin:12px 0 8px; color:#526c78; font-size:10px; line-height:1.5; }
+        .payment-import-table { min-width:1250px; }
+        .payment-import-table th { background:#17445d; color:#fff; }
+        .payment-import-table td { vertical-align:middle; }
+        .payment-import-table input,.payment-import-table select { width:100%; min-width:105px; border:1px solid #cbd8df; background:#fff; padding:7px; border-radius:3px; color:#203c4e; font-size:10px; }
+        .payment-import-description-cell { min-width:230px; max-width:340px; white-space:normal; line-height:1.45; }
+        .payment-import-description-cell small { display:block; margin-top:5px; color:#8a650c; font-size:9px; }
+        .payment-import-table td small { display:block; color:#607986; margin-top:4px; font-size:9px; }
+        .payment-import-recorded-row { background:#eef8f1; }
+        .payment-import-clear { border:1px solid #cbd8df; background:#fff; color:#31566a; padding:8px 12px; font-size:10px; font-weight:800; cursor:pointer; }
         .payment-entry-card { margin-bottom:18px; }
         .payment-summary-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:16px 0 20px; }
         .payment-summary-grid > div { border:1px solid #d7e1e6; background:#f6fafb; padding:15px; border-radius:3px; }

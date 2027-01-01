@@ -7,7 +7,7 @@ const ALL_BUSINESS_PERMISSIONS = [
   "attendance.view", "attendance.create", "attendance.edit",
   "leave.view", "leave.create", "leave.approve",
   "payroll.view", "payroll.create", "payroll.edit", "payroll.generate",
-  "expense.view", "expense.viewAll", "expense.create", "expense.edit", "expense.delete", "expense.approve", "expense.reject",
+  "expense.view", "expense.viewAll", "expense.create", "expense.edit", "expense.delete", "expense.approve", "expense.reject", "expense.payment",
   "purchase.view", "purchase.create", "purchase.edit", "purchase.delete",
   "sales.view", "sales.create", "sales.edit", "sales.delete",
   "stock.view", "stock.issue", "stock.receive", "stock.transfer", "stock.adjust",
@@ -22,7 +22,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
   Manager: [
     "dashboard.view", "users.view", "employees.view", "employees.create", "employees.edit",
     "attendance.view", "attendance.create", "attendance.edit", "leave.view", "leave.approve",
-    "expense.view", "expense.viewAll", "expense.create", "expense.edit", "expense.approve", "expense.reject",
+    "expense.view", "expense.viewAll", "expense.create", "expense.edit", "expense.approve", "expense.reject", "expense.payment",
     "purchase.view", "purchase.create", "purchase.edit", "sales.view", "sales.create", "sales.edit",
     "stock.view", "stock.issue", "stock.receive", "stock.transfer", "manufacturing.view",
     "manufacturing.jobOrder", "manufacturing.production", "manufacturing.packing", "manufacturing.costing",
@@ -36,7 +36,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
   BM: [
     "dashboard.view", "users.view", "employees.view", "employees.create", "employees.edit",
     "attendance.view", "attendance.create", "leave.view", "leave.approve", "expense.view", "expense.create",
-    "expense.approve", "purchase.view", "purchase.create", "sales.view", "sales.create", "stock.view",
+    "expense.approve", "expense.payment", "purchase.view", "purchase.create", "sales.view", "sales.create", "stock.view",
     "stock.issue", "stock.receive", "stock.transfer", "accounts.view", "reports.view",
   ],
   HO: [
@@ -46,7 +46,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
   ],
   Accountant: [
     "dashboard.view", "accounts.view", "accounts.payment", "accounts.receipt", "accounts.journal",
-    "accounts.debitNote", "accounts.creditNote", "expense.view", "expense.create", "expense.edit",
+    "accounts.debitNote", "accounts.creditNote", "expense.view", "expense.create", "expense.edit", "expense.payment",
     "reports.view", "reports.export",
   ],
   Sales: ["dashboard.view", "sales.view", "sales.create", "sales.edit", "accounts.view", "accounts.receipt", "reports.view"],
