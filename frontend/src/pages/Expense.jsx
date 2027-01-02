@@ -151,6 +151,8 @@ export default function Expense() {
   const [activeExpenseTab, setActiveExpenseTab] = useState(canViewExpenses ? "report" : "new");
 
   const [form, setForm] = useState(initialForm);
+  const [natureLines, setNatureLines] = useState([{ id: 1, nature: "", amount: "" }]);
+  const [nextNatureLineId, setNextNatureLineId] = useState(2);
   const [editingExpense, setEditingExpense] = useState(null);
   const [editExpenseForm, setEditExpenseForm] = useState(null);
   const [savingExpenseEdit, setSavingExpenseEdit] = useState(false);
@@ -321,6 +323,7 @@ export default function Expense() {
       return;
     }
     setForm((previous) => ({ ...previous, natureOfExpense: selected }));
+    setNatureLines((rows) => [{ ...rows[0], nature: selected, amount: rows[0]?.amount || String(form.amount || "") }, ...rows.slice(1)]);
     setShowNaturePrompt(false);
     setPendingNatureCandidate("");
     setPendingNatureMatch("");
@@ -714,6 +717,9 @@ export default function Expense() {
         (key) => Boolean(detectedFields[key]) || (key === "natureOfExpense" && Boolean(scannedNature))
       );
 
+      if (matchedNature) {
+        setNatureLines((rows) => [{ ...rows[0], nature: matchedNature, amount: normalizeOcrAmount(ocrFields.amount) || rows[0]?.amount || "" }, ...rows.slice(1)]);
+      }
       setForm((previous) => {
         const next = { ...previous };
         Object.entries(detectedFields).forEach(([key, value]) => {
@@ -820,6 +826,9 @@ export default function Expense() {
             // Send the date explicitly (not only via the spread object).
             body: JSON.stringify({
               ...form,
+              natureItems: natureLines.filter((line) => line.nature && Number(line.amount) > 0).map(({ nature, amount }) => ({ natureOfExpense: nature, amount: Number(amount) })),
+              amount: natureLines.length ? natureLines.reduce((sum, line) => sum + (Number(line.amount) || 0), 0) : Number(form.amount),
+              natureOfExpense: natureLines.filter((line) => line.nature).map((line) => line.nature).join(", ") || form.natureOfExpense,
               date: expenseDate,
               forceSave,
             }),
@@ -884,19 +893,14 @@ export default function Expense() {
       return;
     }
 
-    if (
-      !form.natureOfExpense.trim()
-    ) {
+    if (!natureLines.some((line) => line.nature && Number(line.amount) > 0) && !form.natureOfExpense.trim()) {
       setError(
         "Please enter nature of expense."
       );
       return;
     }
 
-    if (
-      !form.amount ||
-      Number(form.amount) <= 0
-    ) {
+    if (!natureLines.some((line) => line.nature && Number(line.amount) > 0) && (!form.amount || Number(form.amount) <= 0)) {
       setError(
         "Please enter a valid amount."
       );
@@ -1473,7 +1477,7 @@ export default function Expense() {
       </style></head><body><main class="sheet"><header class="brand"><div class="small">OFFICE MANAGEMENT SYSTEM</div><h1>PAYMENT COMPLETION RECEIPT</h1><p>Individual expense payment transaction record</p></header><div class="status">PAYMENT COMPLETED</div><div class="meta"><span>Receipt / UTR: ${escapeHtml(receiptNo)}</span><span>Expense Voucher ID: ${escapeHtml(String(expense?._id || "").slice(-10).toUpperCase() || "-")}</span></div><div class="section">Transaction Details</div><table><tbody>${htmlRows}</tbody></table><div class="section">Payment Summary</div><table class="totals"><tbody><tr><td>Original Expense Amount</td><td style="text-align:right">${escapeHtml(formatAmount(expense?.amount))}</td></tr><tr><td>This Transaction Amount</td><td style="text-align:right">${escapeHtml(formatAmount(payment?.amount))}</td></tr><tr><td>Total Paid Through This Transaction</td><td style="text-align:right">${escapeHtml(formatAmount(progress.paid))}</td></tr><tr><td>Balance After This Transaction</td><td style="text-align:right">${escapeHtml(formatAmount(progress.due))}</td></tr></tbody></table><div class="section">Remarks</div><div class="note">${escapeHtml(payment?.remarks || expense?.description || "-")}</div><div class="signatures"><div>Prepared By</div><div>Checked / Approved By</div><div>Paid By</div><div>Received By</div></div><div class="footer">This is a system-generated payment receipt for the selected transaction.</div></main><script>window.onload=function(){window.focus();window.print();};<\/script></body></html>`;
   }
 
-  function downloadCompletedPaymentReceipt(format) {
+  function downloadCompletedPaymentReceipt(format, shareToWhatsApp = false) {
     const selection = completedPaymentReceipt;
     if (!selection?.expense || !selection?.payment) return;
     const { expense, payment, index = 0 } = selection;
@@ -1591,10 +1595,43 @@ export default function Expense() {
         setError("Unable to generate the payment receipt image.");
         return;
       }
+      const extension = format === "jpg" ? "jpg" : "png";
+      const fileName = `${baseName}.${extension}`;
+      if (shareToWhatsApp) {
+        const message = [
+          "Payment Details",
+          `Payee Name: ${expense.payeeName || "-"}`,
+          `G-Pay / UPI No: ${expense.gpayNo || "-"}`,
+          `Amount: ${formatAmount(payment.amount)}`,
+          `Nature of Payment: ${expense.natureOfExpense || "-"}`,
+        ].join("\n");
+        const receiptFile = new File([blob], fileName, { type: format === "jpg" ? "image/jpeg" : "image/png" });
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [receiptFile] })) {
+          navigator.share({ title: "Payment Receipt", text: message, files: [receiptFile] })
+            .then(() => setCompletedPaymentReceipt(null))
+            .catch((shareError) => {
+              if (shareError?.name !== "AbortError") setError("WhatsApp sharing was not completed. Please download the receipt and share it manually.");
+            });
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(`${message}\n\nReceipt image downloaded. Please attach the downloaded file.`)}`;
+        window.open(whatsappUrl, "_blank", "noopener,noreferrer");
+        setMessage("Receipt image downloaded. WhatsApp opened with payment details; attach the downloaded image.");
+        setCompletedPaymentReceipt(null);
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `${baseName}.${format === "jpg" ? "jpg" : "png"}`;
+      link.download = fileName;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -2188,6 +2225,26 @@ export default function Expense() {
                   {isAdmin && <option value="__add_new__">+ Add New Nature (Admin)</option>}
                 </select>
 
+              </div>
+
+              <div className="field full-width">
+                <label>Nature of Payment Details (Multiple Nature) *</label>
+                {natureLines.map((line) => (
+                  <div key={line.id} className="form-grid" style={{ marginBottom: 8 }}>
+                    <div className="field">
+                      <select aria-label="Nature of Payment" value={line.nature} onChange={(event) => setNatureLines((rows) => rows.map((row) => row.id === line.id ? { ...row, nature: event.target.value } : row))}>
+                        <option value="">Select Nature</option>
+                        {natureOptions.map((name) => <option key={name} value={name}>{name}</option>)}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <input aria-label="Nature amount" type="number" min="0.01" step="0.01" placeholder="Amount for this Nature" value={line.amount} onChange={(event) => setNatureLines((rows) => rows.map((row) => row.id === line.id ? { ...row, amount: event.target.value } : row))} />
+                    </div>
+                    <button type="button" onClick={() => setNatureLines((rows) => rows.length > 1 ? rows.filter((row) => row.id !== line.id) : rows)}>Remove</button>
+                  </div>
+                ))}
+                <button type="button" onClick={() => { setNatureLines((rows) => [...rows, { id: nextNatureLineId, nature: "", amount: "" }]); setNextNatureLineId((id) => id + 1); }}>+ Add Another Nature</button>
+                <strong>Total Amount: {formatAmount(natureLines.reduce((sum, line) => sum + (Number(line.amount) || 0), 0))}</strong>
               </div>
 
               <div className="field">
@@ -2930,6 +2987,7 @@ export default function Expense() {
                 <button type="button" onClick={() => downloadCompletedPaymentReceipt("pdf")}>Download PDF</button>
                 <button type="button" onClick={() => downloadCompletedPaymentReceipt("jpg")}>Download JPG</button>
                 <button type="button" onClick={() => downloadCompletedPaymentReceipt("png")}>Download PNG</button>
+                <button type="button" className="payment-whatsapp-share-button" onClick={() => downloadCompletedPaymentReceipt("png", true)}>Share on WhatsApp</button>
               </div>
             </div>
           </div>
