@@ -15,6 +15,14 @@ const expenseSchema = new mongoose.Schema(
       maxlength: 150,
     },
 
+    natureItems: {
+      type: [{
+        natureOfExpense: { type: String, trim: true, maxlength: 150 },
+        amount: { type: Number, min: 0.01, max: 1000000000 },
+      }],
+      default: [],
+    },
+
     amount: {
       type: Number,
       required: true,
