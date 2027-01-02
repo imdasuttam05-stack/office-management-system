@@ -165,6 +165,7 @@ export const createExpense = async (
     const body = req.body || {};
     const {
       natureOfExpense,
+      natureItems,
       amount,
       gpayNo,
       payeeName,
@@ -176,8 +177,11 @@ export const createExpense = async (
     // Keep compatibility with clients that use expenseDate / expense_date.
     const parsedDate = parseDate(getExpenseDateFromBody(body));
 
-    const expenseAmount =
-      parseAmount(amount);
+    const cleanNatureItems = Array.isArray(natureItems)
+      ? natureItems.map((item) => ({ natureOfExpense: cleanString(item?.natureOfExpense, 150), amount: parseAmount(item?.amount) })).filter((item) => item.natureOfExpense && item.amount > 0)
+      : [];
+    const natureItemsTotal = cleanNatureItems.reduce((sum, item) => sum + item.amount, 0);
+    const expenseAmount = cleanNatureItems.length ? Number(natureItemsTotal.toFixed(2)) : parseAmount(amount);
 
     const cleanNature =
       cleanString(
@@ -377,6 +381,8 @@ export const createExpense = async (
 
         amount:
           expenseAmount,
+
+        natureItems: cleanNatureItems,
 
         gpayNo:
           cleanGpay,
