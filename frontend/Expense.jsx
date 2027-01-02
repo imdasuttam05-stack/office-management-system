@@ -147,6 +147,7 @@ export default function Expense() {
   const canApproveExpense = hasPermission(currentUser, "expense.approve");
   const canRejectExpense = hasPermission(currentUser, "expense.reject");
   const isAdmin = isExpenseAdminUser(currentUser);
+  const canRecordPayment = isAdmin || canApproveExpense || hasPermission(currentUser, "expense.payment");
   const [activeExpenseTab, setActiveExpenseTab] = useState(canViewExpenses ? "report" : "new");
 
   const [form, setForm] = useState(initialForm);
@@ -168,6 +169,17 @@ export default function Expense() {
     nature: "",
   });
   const [exportingExcel, setExportingExcel] = useState(false);
+  const [paymentForm, setPaymentForm] = useState({
+    expenseId: "", paymentDate: getToday(), amount: "", paymentMode: "upi", reference: "", remarks: "",
+  });
+  const [savingPayment, setSavingPayment] = useState(false);
+  const [paymentDocumentExpense, setPaymentDocumentExpense] = useState(null);
+  const [completedPaymentReceipt, setCompletedPaymentReceipt] = useState(null);
+  const [paymentImportRows, setPaymentImportRows] = useState([]);
+  const [paymentImportFileName, setPaymentImportFileName] = useState("");
+  const [paymentImportLoading, setPaymentImportLoading] = useState(false);
+  const [paymentImportEngine, setPaymentImportEngine] = useState("");
+  const [paymentImportWarning, setPaymentImportWarning] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [loadingExpenses, setLoadingExpenses] = useState(false);
@@ -191,6 +203,7 @@ export default function Expense() {
 
   const fileInputRef = useRef(null);
   const cameraInputRef = useRef(null);
+  const paymentImportInputRef = useRef(null);
 
   /* =========================================================
      LOAD
@@ -1045,6 +1058,585 @@ export default function Expense() {
   }
 
   /* =========================================================
+     PAYMENT ENTRY + PAYMENT DOCUMENTS
+  ========================================================= */
+
+  function getExpenseDue(expense) {
+    return Math.max(0, Number(expense?.amount || 0) - Number(expense?.paidAmount || 0));
+  }
+
+  function openPaymentEntry(expense) {
+    if (!canRecordPayment) {
+      setError("You do not have permission to record expense payments.");
+      return;
+    }
+    const due = getExpenseDue(expense);
+    setPaymentForm({
+      expenseId: expense?._id || "",
+      paymentDate: getToday(),
+      amount: due > 0 ? due.toFixed(2) : "",
+      paymentMode: "upi",
+      reference: "",
+      remarks: "",
+    });
+    setPaymentDocumentExpense(null);
+    setError("");
+    setMessage("");
+    setActiveExpenseTab("payment");
+  }
+
+  function handlePaymentExpenseChange(event) {
+    const expense = expenses.find((item) => item._id === event.target.value);
+    setPaymentForm((previous) => ({
+      ...previous,
+      expenseId: event.target.value,
+      amount: expense ? getExpenseDue(expense).toFixed(2) : "",
+    }));
+  }
+
+  function suggestPaymentExpenseForImportedRow(transaction) {
+    if (transaction?.kind !== "bank_transaction" || transaction?.direction !== "debit") return "";
+    const amount = Number(transaction.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) return "";
+
+    const candidates = pendingPaymentExpenses.filter((expense) => getExpenseDue(expense) + 0.009 >= amount);
+    if (!candidates.length) return "";
+    const transactionDate = transaction.date ? new Date(`${transaction.date}T00:00:00`) : null;
+    const dateDistance = (expense) => {
+      const expenseDate = new Date(expense.date);
+      if (!transactionDate || Number.isNaN(transactionDate.getTime()) || Number.isNaN(expenseDate.getTime())) return Infinity;
+      return Math.abs(transactionDate.getTime() - expenseDate.getTime()) / 86400000;
+    };
+
+    const reference = String(transaction.reference || "").trim().toLowerCase();
+    if (reference) {
+      const referenceMatches = candidates.filter((expense) => String(expense.gpayNo || "").trim().toLowerCase() === reference);
+      if (referenceMatches.length === 1) return referenceMatches[0]._id;
+    }
+
+    const exactAmount = candidates.filter((expense) => Math.abs(getExpenseDue(expense) - amount) <= 0.009);
+    const closeDate = exactAmount.filter((expense) => dateDistance(expense) <= 15);
+    if (closeDate.length === 1) return closeDate[0]._id;
+
+    const payee = String(transaction.payeeName || "").trim().toLowerCase();
+    if (payee) {
+      const payeeMatches = candidates.filter((expense) => {
+        const name = String(expense.payeeName || "").trim().toLowerCase();
+        return name && (name.includes(payee) || payee.includes(name));
+      });
+      if (payeeMatches.length === 1) return payeeMatches[0]._id;
+    }
+
+    return "";
+  }
+
+  function updateImportedPaymentRow(index, changes) {
+    setPaymentImportRows((previous) => previous.map((row, rowIndex) =>
+      rowIndex === index ? { ...row, ...changes } : row
+    ));
+  }
+
+  async function handlePaymentStatementFile(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const extension = String(file.name || "").split(".").pop().toLowerCase();
+    const spreadsheet = ["xlsx", "xls", "csv"].includes(extension);
+    const document = ["pdf", "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"].includes(extension);
+    if (!spreadsheet && !document) {
+      setError("Upload Excel, CSV, PDF, JPG, PNG, WEBP, BMP or TIFF statement file.");
+      event.target.value = "";
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setError("Statement file must be smaller than 15 MB.");
+      event.target.value = "";
+      return;
+    }
+
+    const token = localStorage.getItem("token");
+    if (!token) {
+      setError("Your session has expired. Please login again.");
+      event.target.value = "";
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", file);
+    const apiBase = API_URL.replace(/\/$/, "");
+    const endpoint = spreadsheet ? "/api/expenses/payment-import/preview" : "/api/ocr/bank-statement";
+
+    try {
+      setPaymentImportLoading(true);
+      setPaymentImportFileName(file.name);
+      setPaymentImportRows([]);
+      setPaymentImportEngine("");
+      setPaymentImportWarning("");
+      setError("");
+      setMessage("");
+      const response = await fetch(apiBase + endpoint, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token },
+        body: formData,
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.message || data.error || "Unable to read the uploaded statement file.");
+      const rows = (Array.isArray(data.transactions) ? data.transactions : []).map((transaction, index) => {
+        const row = {
+          ...transaction,
+          id: transaction.id || `import-${index + 1}`,
+          date: String(transaction.date || "").slice(0, 10),
+          amount: Number(transaction.amount || 0),
+          direction: ["debit", "credit", "unknown"].includes(transaction.direction) ? transaction.direction : "unknown",
+          kind: transaction.kind || "unknown",
+          paymentMode: ["cash", "bank_transfer", "upi", "cheque", "other"].includes(transaction.paymentMode) ? transaction.paymentMode : "other",
+          expenseId: "",
+          recorded: false,
+        };
+        row.expenseId = suggestPaymentExpenseForImportedRow(row);
+        return row;
+      });
+      setPaymentImportRows(rows);
+      setPaymentImportEngine(data.engine || (spreadsheet ? "Excel / CSV Reader" : "Statement OCR"));
+      setPaymentImportWarning(data.warning || "");
+      if (!rows.length) throw new Error("No dated transaction rows were found in this file.");
+      setMessage(`${rows.length} transaction row(s) read. Verify debit/credit and select the matching expense before recording payment.`);
+    } catch (err) {
+      setError(err.message || "Unable to import this statement file.");
+    } finally {
+      setPaymentImportLoading(false);
+      event.target.value = "";
+    }
+  }
+
+  async function recordImportedPayment(row, rowIndex) {
+    if (!canRecordPayment) {
+      setError("You do not have permission to record expense payments.");
+      return;
+    }
+    if (row.kind !== "bank_transaction") {
+      setError("This row is a ledger entry or receipt, not an outgoing bank payment. It cannot be posted as an Expense Payment.");
+      return;
+    }
+    if (row.direction !== "debit") {
+      setError(row.direction === "credit" ? "This is an incoming/credit transaction. Only outgoing/debit transactions can pay an expense." : "Select Debit / Outgoing only after checking the original statement.");
+      return;
+    }
+    const selected = expenses.find((item) => item._id === row.expenseId);
+    if (!selected) {
+      setError("Select the expense voucher that this bank transaction pays.");
+      return;
+    }
+    const amount = Number(row.amount);
+    const due = getExpenseDue(selected);
+    if (!row.date || !Number.isFinite(amount) || amount <= 0 || amount > due + 0.009) {
+      setError(`Check transaction date and amount. The selected voucher due is ${formatAmount(due)}.`);
+      return;
+    }
+
+    updateImportedPaymentRow(rowIndex, { saving: true });
+    try {
+      setError("");
+      const response = await fetch(`${API_URL}/api/expenses/${selected._id}/payment`, {
+        method: "PATCH",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          paymentDate: row.date,
+          amount,
+          paymentMode: row.paymentMode || "other",
+          reference: row.reference || "",
+          remarks: `Imported from ${paymentImportFileName || "statement"}: ${row.description || "Bank statement transaction"}`.slice(0, 1000),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.message || "Unable to record imported payment.");
+      updateImportedPaymentRow(rowIndex, { saving: false, recorded: true, recordedExpenseId: selected._id });
+      setMessage(`Payment ${formatAmount(amount)} recorded for ${selected.payeeName || "selected expense"}.`);
+      await loadExpenses();
+    } catch (err) {
+      updateImportedPaymentRow(rowIndex, { saving: false });
+      setError(err.message || "Unable to record imported payment.");
+    }
+  }
+
+  function clearPaymentImport() {
+    setPaymentImportRows([]);
+    setPaymentImportFileName("");
+    setPaymentImportEngine("");
+    setPaymentImportWarning("");
+    if (paymentImportInputRef.current) paymentImportInputRef.current.value = "";
+  }
+
+  async function savePaymentEntry(event) {
+    event.preventDefault();
+    if (!canRecordPayment) {
+      setError("You do not have permission to record expense payments.");
+      return;
+    }
+    const selected = expenses.find((item) => item._id === paymentForm.expenseId);
+    if (!selected) {
+      setError("Please select an expense with an outstanding balance.");
+      return;
+    }
+    const amount = Number(paymentForm.amount);
+    const due = getExpenseDue(selected);
+    if (!paymentForm.paymentDate || !Number.isFinite(amount) || amount <= 0 || amount > due + 0.009) {
+      setError(`Enter a valid payment amount. Current due: ${formatAmount(due)}.`);
+      return;
+    }
+
+    try {
+      setSavingPayment(true);
+      setError("");
+      const response = await fetch(`${API_URL}/api/expenses/${selected._id}/payment`, {
+        method: "PATCH",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          paymentDate: paymentForm.paymentDate,
+          amount,
+          paymentMode: paymentForm.paymentMode,
+          reference: paymentForm.reference,
+          remarks: paymentForm.remarks,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.message || "Unable to save payment entry.");
+      setMessage(data.message || "Payment entry saved.");
+      setPaymentForm({ expenseId: "", paymentDate: getToday(), amount: "", paymentMode: "upi", reference: "", remarks: "" });
+      await loadExpenses();
+    } catch (err) {
+      setError(err.message || "Unable to save payment entry.");
+    } finally {
+      setSavingPayment(false);
+    }
+  }
+
+  function buildPaymentDocumentHtml(expense) {
+    const paid = Number(expense?.paidAmount || 0);
+    const due = getExpenseDue(expense);
+    const paymentStatus = (expense?.paymentStatus || "pending") === "completed" ? "PAYMENT COMPLETED" : "PAYMENT PENDING";
+    const paymentRows = Array.isArray(expense?.paymentEntries) ? expense.paymentEntries : [];
+    const historyRows = paymentRows.map((entry) => `<tr><td>${escapeHtml(formatDate(entry.paymentDate))}</td><td>${escapeHtml(String(entry.paymentMode || "").replaceAll("_", " ").toUpperCase())}</td><td>${escapeHtml(entry.reference || "-")}</td><td class="amount">${escapeHtml(formatAmount(entry.amount))}</td></tr>`).join("");
+    return `<!doctype html><html><head><meta charset="utf-8"><title>Expense Payment Voucher</title><style>
+      @page{size:A4;margin:16mm}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#17374c;margin:0;font-size:12px}.sheet{border:1.5px solid #183f58;padding:22px;min-height:250mm}.brand{background:#123c55;color:#fff;padding:18px 20px;margin:-22px -22px 18px}.brand .small{font-size:10px;letter-spacing:1.5px;color:#c8d9e2}.brand h1{font-size:22px;margin:7px 0 4px}.brand p{margin:0;color:#d5e3e9;font-size:11px}.status{display:inline-block;margin:2px 0 18px;padding:8px 12px;border:1px solid #d5a92e;background:#fff6d9;color:#765b0c;font-weight:bold;letter-spacing:.6px}.status.complete{border-color:#6db08a;background:#e9f7ee;color:#176b3a}.meta{display:flex;justify-content:space-between;margin:0 0 14px;color:#4b6574;font-size:11px}.section{font-weight:bold;color:#27786e;border-bottom:1px solid #d7e4e8;padding-bottom:7px;margin:20px 0 8px;text-transform:uppercase;letter-spacing:.6px}table{width:100%;border-collapse:collapse}td,th{border:1px solid #dbe4e9;padding:10px;text-align:left}th{width:28%;background:#f2f7f9;color:#536d7a;font-size:10px;text-transform:uppercase}.amount{text-align:right;white-space:nowrap}.totals{margin:14px 0 6px auto;width:310px}.totals td{padding:9px}.totals tr:last-child td{background:#eaf3f5;font-size:14px;font-weight:bold}.note{min-height:42px;border:1px solid #dbe4e9;padding:10px;color:#415867}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:44px 34px;margin-top:68px}.signatures div{border-top:1px solid #607986;padding-top:8px;text-align:center;color:#536d7a;font-size:10px}.footer{margin-top:32px;text-align:center;color:#81929b;font-size:9px}@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}.sheet{min-height:250mm}}</style></head><body><main class="sheet"><header class="brand"><div class="small">OFFICE MANAGEMENT SYSTEM</div><h1>EXPENSE PAYMENT VOUCHER</h1><p>Payment record and outstanding expense statement</p></header><div class="status ${paymentStatus === "PAYMENT COMPLETED" ? "complete" : ""}">${paymentStatus}</div><div class="meta"><span>Voucher ID: ${escapeHtml(String(expense?._id || "").slice(-10).toUpperCase() || "-")}</span><span>Generated: ${escapeHtml(new Date().toLocaleString("en-IN"))}</span></div><div class="section">Expense Details</div><table><tbody><tr><th>Expense Date</th><td>${escapeHtml(formatDate(expense?.date))}</td></tr><tr><th>Nature of Payment</th><td>${escapeHtml(expense?.natureOfExpense || "-")}</td></tr><tr><th>Payee Name</th><td>${escapeHtml(expense?.payeeName || "-")}</td></tr><tr><th>Bill No</th><td>${escapeHtml(expense?.billNo || "-")}</td></tr><tr><th>G-Pay / UPI No</th><td>${escapeHtml(expense?.gpayNo || "-")}</td></tr><tr><th>Description</th><td>${escapeHtml(expense?.description || "-")}</td></tr></tbody></table><table class="totals"><tbody><tr><td>Expense Amount</td><td class="amount">${escapeHtml(formatAmount(expense?.amount))}</td></tr><tr><td>Paid Amount</td><td class="amount">${escapeHtml(formatAmount(paid))}</td></tr><tr><td>Balance Due</td><td class="amount">${escapeHtml(formatAmount(due))}</td></tr></tbody></table><div class="section">Payment History</div><table><thead><tr><th>Payment Date</th><th>Mode</th><th>Reference No</th><th class="amount">Amount</th></tr></thead><tbody>${historyRows || '<tr><td colspan="4">No payment has been recorded yet.</td></tr>'}</tbody></table><div class="section">Remarks</div><div class="note">${escapeHtml(expense?.description || "-")}</div><div class="signatures"><div>Prepared By</div><div>Checked / Approved By</div><div>Paid By</div><div>Received By</div></div><div class="footer">This is a system-generated expense payment document.</div></main><script>window.onload=function(){window.focus();window.print();};<\/script></body></html>`;
+  }
+
+  function downloadPaymentDocument(format) {
+    const expense = paymentDocumentExpense;
+    if (!expense) return;
+    const html = buildPaymentDocumentHtml(expense);
+    const baseName = `expense-payment-${String(expense._id || "voucher").slice(-8)}`;
+
+    if (format === "pdf") {
+      const printWindow = window.open("", "_blank");
+      if (!printWindow) {
+        setError("Please allow pop-ups to create the PDF payment document.");
+        return;
+      }
+      printWindow.document.open();
+      printWindow.document.write(html);
+      printWindow.document.close();
+      setPaymentDocumentExpense(null);
+      return;
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = 1240;
+    canvas.height = 1754;
+    const context = canvas.getContext("2d");
+    if (!context) {
+      setError("Your browser could not create the image document.");
+      return;
+    }
+    const paid = Number(expense.paidAmount || 0);
+    const due = getExpenseDue(expense);
+    const lines = [
+      ["Expense Date", formatDate(expense.date)],
+      ["Nature of Payment", expense.natureOfExpense || "-"],
+      ["Payee Name", expense.payeeName || "-"],
+      ["Bill No", expense.billNo || "-"],
+      ["G-Pay / UPI No", expense.gpayNo || "-"],
+      ["Description", expense.description || "-"],
+      ["Expense Amount", formatAmount(expense.amount)],
+      ["Paid Amount", formatAmount(paid)],
+      ["Balance Due", formatAmount(due)],
+      ["Payment Status", expense.paymentStatus === "completed" ? "PAYMENT COMPLETED" : "PAYMENT PENDING"],
+    ];
+    context.fillStyle = "#ffffff"; context.fillRect(0, 0, canvas.width, canvas.height);
+    context.strokeStyle = "#123c55"; context.lineWidth = 3; context.strokeRect(38, 38, 1164, 1678);
+    context.fillStyle = "#123c55"; context.fillRect(40, 40, 1160, 220);
+    context.fillStyle = "#c8d9e2"; context.font = "bold 20px Arial"; context.fillText("OFFICE MANAGEMENT SYSTEM", 86, 92);
+    context.fillStyle = "#ffffff"; context.font = "bold 40px Arial"; context.fillText("EXPENSE PAYMENT VOUCHER", 86, 158);
+    context.fillStyle = "#d5e3e9"; context.font = "20px Arial"; context.fillText("Payment record and outstanding expense statement", 86, 205);
+    context.fillStyle = expense.paymentStatus === "completed" ? "#e9f7ee" : "#fff6d9"; context.fillRect(86, 292, 370, 54);
+    context.fillStyle = expense.paymentStatus === "completed" ? "#176b3a" : "#765b0c"; context.font = "bold 22px Arial"; context.fillText(expense.paymentStatus === "completed" ? "PAYMENT COMPLETED" : "PAYMENT PENDING", 105, 326);
+    context.fillStyle = "#4b6574"; context.font = "18px Arial"; context.fillText(`Voucher ID: ${String(expense._id || "").slice(-10).toUpperCase() || "-"}`, 86, 390);
+    context.fillText(`Generated: ${new Date().toLocaleString("en-IN")}`, 720, 390);
+    let y = 460;
+    context.fillStyle = "#27786e"; context.font = "bold 22px Arial"; context.fillText("EXPENSE DETAILS", 86, y);
+    y += 24;
+    for (let index = 0; index < lines.length; index += 1) {
+      const [label, value] = lines[index];
+      const isTotal = index >= 6;
+      const rowHeight = label === "Description" ? 88 : 70;
+      context.fillStyle = isTotal ? (label === "Balance Due" ? "#eaf3f5" : "#f3f7f8") : (index % 2 ? "#ffffff" : "#f7fafb");
+      context.fillRect(86, y, 1068, rowHeight);
+      context.strokeStyle = "#dbe4e9"; context.lineWidth = 1; context.strokeRect(86, y, 1068, rowHeight);
+      context.fillStyle = "#536d7a"; context.font = "bold 18px Arial"; context.fillText(label.toUpperCase(), 108, y + 42);
+      context.fillStyle = "#17374c"; context.font = isTotal ? "bold 22px Arial" : "20px Arial";
+      const textValue = String(value);
+      const max = 690;
+      if (context.measureText(textValue).width > max) {
+        let chunk = ""; let valueY = y + 38;
+        for (const word of textValue.split(/\s+/)) {
+          const next = chunk ? `${chunk} ${word}` : word;
+          if (context.measureText(next).width > max && chunk) { context.fillText(chunk, 430, valueY); valueY += 25; chunk = word; } else chunk = next;
+        }
+        if (chunk) context.fillText(chunk, 430, valueY);
+      } else context.fillText(textValue, 430, y + 42);
+      y += rowHeight;
+    }
+    y += 42;
+    context.fillStyle = "#27786e"; context.font = "bold 22px Arial"; context.fillText("AUTHORIZATION", 86, y);
+    y += 95;
+    const signatureLabels = ["Prepared By", "Checked / Approved By", "Paid By", "Received By"];
+    signatureLabels.forEach((label, index) => {
+      const x = index % 2 === 0 ? 110 : 650;
+      const yy = y + Math.floor(index / 2) * 145;
+      context.strokeStyle = "#607986"; context.beginPath(); context.moveTo(x, yy); context.lineTo(x + 430, yy); context.stroke();
+      context.fillStyle = "#536d7a"; context.font = "18px Arial"; context.fillText(label, x + 110, yy + 32);
+    });
+    context.fillStyle = "#81929b"; context.font = "16px Arial"; context.textAlign = "center"; context.fillText("This is a system-generated expense payment document.", canvas.width / 2, 1670);
+    canvas.toBlob((blob) => {
+      if (!blob) { setError("Unable to generate the image document."); return; }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url; link.download = `${baseName}.${format === "jpg" ? "jpg" : "png"}`;
+      document.body.appendChild(link); link.click(); link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setPaymentDocumentExpense(null);
+    }, format === "jpg" ? "image/jpeg" : "image/png", 0.94);
+  }
+
+  function getPaymentModeLabel(value) {
+    const labels = {
+      cash: "Cash",
+      bank_transfer: "Bank Transfer",
+      upi: "UPI",
+      cheque: "Cheque",
+      other: "Other",
+    };
+    return labels[String(value || "").toLowerCase()] || "Other";
+  }
+
+  function getPaymentRecordedTime(payment) {
+    if (!payment?.recordedAt) return "-";
+    const date = new Date(payment.recordedAt);
+    return Number.isNaN(date.getTime()) ? "-" : date.toLocaleString("en-IN");
+  }
+
+  function getPaymentProgress(expense, payment, fallbackIndex = 0) {
+    const entries = Array.isArray(expense?.paymentEntries) ? expense.paymentEntries : [];
+    const selectedIndex = payment?._id
+      ? entries.findIndex((entry) => String(entry._id) === String(payment._id))
+      : fallbackIndex;
+    const safeIndex = selectedIndex >= 0 ? selectedIndex : fallbackIndex;
+    const paidUntilTransaction = entries
+      .slice(0, safeIndex + 1)
+      .reduce((sum, entry) => sum + Number(entry.amount || 0), 0);
+    return {
+      paid: paidUntilTransaction,
+      due: Math.max(0, Number(expense?.amount || 0) - paidUntilTransaction),
+    };
+  }
+
+  function buildCompletedPaymentReceiptHtml(selection) {
+    const { expense, payment, index = 0 } = selection || {};
+    const progress = getPaymentProgress(expense, payment, index);
+    const receiptNo = payment?.reference || String(payment?._id || `${expense?._id || "PAY"}-${index + 1}`).slice(-16).toUpperCase();
+    const rows = [
+      ["Payment Date", formatDate(payment?.paymentDate)],
+      ["Payment Recorded At", getPaymentRecordedTime(payment)],
+      ["Expense Date", formatDate(expense?.date)],
+      ["Nature of Payment", expense?.natureOfExpense || "-"],
+      ["Payee Name", expense?.payeeName || "-"],
+      ["Bill No", expense?.billNo || "-"],
+      ["G-Pay / UPI No", expense?.gpayNo || "-"],
+      ["Payment Mode", getPaymentModeLabel(payment?.paymentMode)],
+      ["Transaction / UTR Reference", payment?.reference || "-"],
+      ["Transaction Remarks", payment?.remarks || "-"],
+      ["Expense Description", expense?.description || "-"],
+    ];
+    const htmlRows = rows.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join("");
+
+    return `<!doctype html><html><head><meta charset="utf-8"><title>Payment Receipt ${escapeHtml(receiptNo)}</title><style>
+      @page{size:A4;margin:15mm}*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;color:#17374c;margin:0;font-size:12px;background:#fff}.sheet{border:1.5px solid #183f58;padding:22px;min-height:260mm}.brand{background:#123c55;color:#fff;padding:18px 20px;margin:-22px -22px 18px}.brand .small{font-size:10px;letter-spacing:1.5px;color:#c8d9e2}.brand h1{font-size:23px;margin:7px 0 4px}.brand p{margin:0;color:#d5e3e9;font-size:11px}.status{display:inline-block;margin:2px 0 18px;padding:8px 12px;border:1px solid #6db08a;background:#e9f7ee;color:#176b3a;font-weight:bold;letter-spacing:.6px}.meta{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 14px;color:#4b6574;font-size:11px}.section{font-weight:bold;color:#27786e;border-bottom:1px solid #d7e4e8;padding-bottom:7px;margin:20px 0 8px;text-transform:uppercase;letter-spacing:.6px}table{width:100%;border-collapse:collapse}td,th{border:1px solid #dbe4e9;padding:10px;text-align:left;vertical-align:top}th{width:34%;background:#f2f7f9;color:#536d7a;font-size:10px;text-transform:uppercase}.totals{margin:14px 0 6px auto;width:360px}.totals td{padding:10px}.totals tr:last-child td{background:#e9f7ee;color:#176b3a;font-size:15px;font-weight:bold}.note{min-height:38px;border:1px solid #dbe4e9;padding:10px;color:#415867;white-space:pre-wrap}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:52px 34px;margin-top:68px}.signatures div{border-top:1px solid #607986;padding-top:8px;text-align:center;color:#536d7a;font-size:10px}.footer{margin-top:32px;text-align:center;color:#81929b;font-size:9px}@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}.sheet{min-height:260mm}}
+      </style></head><body><main class="sheet"><header class="brand"><div class="small">OFFICE MANAGEMENT SYSTEM</div><h1>PAYMENT COMPLETION RECEIPT</h1><p>Individual expense payment transaction record</p></header><div class="status">PAYMENT COMPLETED</div><div class="meta"><span>Receipt / UTR: ${escapeHtml(receiptNo)}</span><span>Expense Voucher ID: ${escapeHtml(String(expense?._id || "").slice(-10).toUpperCase() || "-")}</span></div><div class="section">Transaction Details</div><table><tbody>${htmlRows}</tbody></table><div class="section">Payment Summary</div><table class="totals"><tbody><tr><td>Original Expense Amount</td><td style="text-align:right">${escapeHtml(formatAmount(expense?.amount))}</td></tr><tr><td>This Transaction Amount</td><td style="text-align:right">${escapeHtml(formatAmount(payment?.amount))}</td></tr><tr><td>Total Paid Through This Transaction</td><td style="text-align:right">${escapeHtml(formatAmount(progress.paid))}</td></tr><tr><td>Balance After This Transaction</td><td style="text-align:right">${escapeHtml(formatAmount(progress.due))}</td></tr></tbody></table><div class="section">Remarks</div><div class="note">${escapeHtml(payment?.remarks || expense?.description || "-")}</div><div class="signatures"><div>Prepared By</div><div>Checked / Approved By</div><div>Paid By</div><div>Received By</div></div><div class="footer">This is a system-generated payment receipt for the selected transaction.</div></main><script>window.onload=function(){window.focus();window.print();};<\/script></body></html>`;
+  }
+
+  function downloadCompletedPaymentReceipt(format, shareToWhatsApp = false) {
+    const selection = completedPaymentReceipt;
+    if (!selection?.expense || !selection?.payment) return;
+    const { expense, payment, index = 0 } = selection;
+    const referenceSlug = String(payment.reference || payment._id || `${expense._id}-${index + 1}`)
+      .replace(/[^a-z0-9_-]+/gi, "-")
+      .slice(-32);
+    const paymentSuffix = String(payment._id || `${index + 1}`).slice(-6);
+    const baseName = `payment-receipt-${referenceSlug || "transaction"}-${paymentSuffix}`;
+
+    if (format === "pdf") {
+      const printWindow = window.open("", "_blank");
+      if (!printWindow) {
+        setError("Please allow pop-ups to save the PDF payment receipt.");
+        return;
+      }
+      printWindow.document.open();
+      printWindow.document.write(buildCompletedPaymentReceiptHtml(selection));
+      printWindow.document.close();
+      setCompletedPaymentReceipt(null);
+      return;
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = 1240;
+    canvas.height = 1754;
+    const context = canvas.getContext("2d");
+    if (!context) {
+      setError("Your browser could not create the payment receipt image.");
+      return;
+    }
+
+    const progress = getPaymentProgress(expense, payment, index);
+    const lines = [
+      ["Receipt / UTR", payment.reference || String(payment._id || "-")],
+      ["Payment Date", formatDate(payment.paymentDate)],
+      ["Recorded At", getPaymentRecordedTime(payment)],
+      ["Expense Date", formatDate(expense.date)],
+      ["Nature of Payment", expense.natureOfExpense || "-"],
+      ["Payee Name", expense.payeeName || "-"],
+      ["Bill No", expense.billNo || "-"],
+      ["G-Pay / UPI No", expense.gpayNo || "-"],
+      ["Payment Mode", getPaymentModeLabel(payment.paymentMode)],
+      ["Transaction Reference", payment.reference || "-"],
+      ["Transaction Remarks", payment.remarks || "-"],
+      ["Expense Description", expense.description || "-"],
+      ["Original Expense Amount", formatAmount(expense.amount)],
+      ["This Transaction Amount", formatAmount(payment.amount)],
+      ["Total Paid Through This Transaction", formatAmount(progress.paid)],
+      ["Balance After This Transaction", formatAmount(progress.due)],
+    ];
+
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.strokeStyle = "#123c55";
+    context.lineWidth = 3;
+    context.strokeRect(38, 38, 1164, 1678);
+    context.fillStyle = "#123c55";
+    context.fillRect(40, 40, 1160, 230);
+    context.fillStyle = "#c8d9e2";
+    context.font = "bold 20px Arial";
+    context.fillText("OFFICE MANAGEMENT SYSTEM", 86, 92);
+    context.fillStyle = "#ffffff";
+    context.font = "bold 42px Arial";
+    context.fillText("PAYMENT COMPLETION RECEIPT", 86, 158);
+    context.fillStyle = "#d5e3e9";
+    context.font = "20px Arial";
+    context.fillText("Individual expense payment transaction record", 86, 207);
+    context.fillStyle = "#e9f7ee";
+    context.fillRect(86, 300, 380, 58);
+    context.fillStyle = "#176b3a";
+    context.font = "bold 23px Arial";
+    context.fillText("PAYMENT COMPLETED", 105, 338);
+    context.fillStyle = "#4b6574";
+    context.font = "18px Arial";
+    context.fillText(`Expense Voucher ID: ${String(expense._id || "").slice(-10).toUpperCase() || "-"}`, 86, 408);
+
+    let y = 470;
+    lines.forEach(([label, value], indexValue) => {
+      const isAmount = indexValue >= 12;
+      const valueText = String(value ?? "-");
+      context.font = isAmount ? "bold 20px Arial" : "19px Arial";
+      const maxWidth = 690;
+      const words = valueText.split(/\s+/);
+      const wrapped = [];
+      let current = "";
+      words.forEach((word) => {
+        const candidate = current ? `${current} ${word}` : word;
+        if (context.measureText(candidate).width > maxWidth && current) {
+          wrapped.push(current);
+          current = word;
+        } else current = candidate;
+      });
+      if (current) wrapped.push(current);
+      const rowHeight = Math.max(64, 28 + wrapped.length * 25);
+      context.fillStyle = isAmount ? (label.startsWith("Balance") ? "#e9f7ee" : "#f2f7f9") : (indexValue % 2 ? "#ffffff" : "#f7fafb");
+      context.fillRect(86, y, 1068, rowHeight);
+      context.strokeStyle = "#dbe4e9";
+      context.lineWidth = 1;
+      context.strokeRect(86, y, 1068, rowHeight);
+      context.fillStyle = "#536d7a";
+      context.font = "bold 17px Arial";
+      context.fillText(label.toUpperCase(), 108, y + Math.min(39, rowHeight - 13));
+      context.fillStyle = "#17374c";
+      context.font = isAmount ? "bold 20px Arial" : "19px Arial";
+      wrapped.forEach((line, lineIndex) => context.fillText(line, 430, y + 29 + lineIndex * 25));
+      y += rowHeight;
+    });
+
+    context.fillStyle = "#81929b";
+    context.font = "16px Arial";
+    context.textAlign = "center";
+    context.fillText("This is a system-generated receipt for the selected payment transaction.", canvas.width / 2, 1690);
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        setError("Unable to generate the payment receipt image.");
+        return;
+      }
+      const extension = format === "jpg" ? "jpg" : "png";
+      const fileName = `${baseName}.${extension}`;
+      if (shareToWhatsApp) {
+        const message = [
+          "Payment Details",
+          `Payee Name: ${expense.payeeName || "-"}`,
+          `G-Pay / UPI No: ${expense.gpayNo || "-"}`,
+          `Amount: ${formatAmount(payment.amount)}`,
+          `Nature of Payment: ${expense.natureOfExpense || "-"}`,
+        ].join("\n");
+        const receiptFile = new File([blob], fileName, { type: format === "jpg" ? "image/jpeg" : "image/png" });
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [receiptFile] })) {
+          navigator.share({ title: "Payment Receipt", text: message, files: [receiptFile] })
+            .then(() => setCompletedPaymentReceipt(null))
+            .catch((shareError) => {
+              if (shareError?.name !== "AbortError") setError("WhatsApp sharing was not completed. Please download the receipt and share it manually.");
+            });
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(`${message}\n\nReceipt image downloaded. Please attach the downloaded file.`)}`;
+        window.open(whatsappUrl, "_blank", "noopener,noreferrer");
+        setMessage("Receipt image downloaded. WhatsApp opened with payment details; attach the downloaded image.");
+        setCompletedPaymentReceipt(null);
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setCompletedPaymentReceipt(null);
+    }, format === "jpg" ? "image/jpeg" : "image/png", 0.94);
+  }
+
+  /* =========================================================
      DELETE
   ========================================================= */
 
@@ -1200,6 +1792,14 @@ export default function Expense() {
       0
     );
 
+  const pendingPaymentExpenses = expenses.filter((item) => getExpenseDue(item) > 0.009);
+  const completedPaymentExpenses = expenses.filter((item) => (item.paymentStatus || "pending") === "completed");
+  const completedPaymentTransactions = completedPaymentExpenses
+    .flatMap((expense) => (Array.isArray(expense.paymentEntries) ? expense.paymentEntries : []).map((payment, index) => ({ expense, payment, index })))
+    .sort((left, right) => new Date(right.payment.paymentDate || 0) - new Date(left.payment.paymentDate || 0));
+  const completedExpensesWithoutPaymentHistory = completedPaymentExpenses.filter((expense) => !Array.isArray(expense.paymentEntries) || expense.paymentEntries.length === 0);
+  const totalPaymentDue = pendingPaymentExpenses.reduce((total, item) => total + getExpenseDue(item), 0);
+
   function updateReportFilter(event) {
     const { name, value } = event.target;
     setReportFilters((previous) => ({ ...previous, [name]: value }));
@@ -1289,6 +1889,7 @@ export default function Expense() {
         <td>${escapeHtml(item.natureOfExpense || "-")}</td>
         <td>${escapeHtml(item.billNo || "-")}</td>
         <td class="amount">${escapeHtml(formatAmount(item.amount))}</td>
+        <td>${escapeHtml(item.paymentStatus || "pending")}</td>
         <td>${escapeHtml(item.status || "pending")}</td>
       </tr>`).join("");
     const dateRows = dateWiseSummary.map((item) => `<tr><td>${escapeHtml(item.label)}</td><td>${item.count}</td><td class="amount">${escapeHtml(formatAmount(item.amount))}</td></tr>`).join("");
@@ -1302,7 +1903,7 @@ export default function Expense() {
       </style></head><body>
       <h1>Expense Report</h1><p class="muted">Period: ${escapeHtml(period)} | Payee: ${escapeHtml(selectedPayee)} | Nature: ${escapeHtml(selectedNature)} | Generated: ${escapeHtml(new Date().toLocaleString("en-IN"))}</p>
       <div class="summary"><div>Vouchers<b>${reportRows.length}</b></div><div>Total Amount<b>${escapeHtml(formatAmount(reportTotal))}</b></div></div>
-      <h2>Expense Details</h2><table><thead><tr><th>Date</th><th>Payee</th><th>Nature</th><th>Bill No</th><th>Amount</th><th>Status</th></tr></thead><tbody>${detailRows || '<tr><td colspan="6" class="empty">No expenses found for selected filters.</td></tr>'}</tbody></table>
+      <h2>Expense Details</h2><table><thead><tr><th>Date</th><th>Payee</th><th>Nature</th><th>Bill No</th><th>Amount</th><th>Payment Status</th><th>Approval Status</th></tr></thead><tbody>${detailRows || '<tr><td colspan="7" class="empty">No expenses found for selected filters.</td></tr>'}</tbody></table>
       <h2>Date-wise Summary</h2><table><thead><tr><th>Date</th><th>Vouchers</th><th>Total Amount</th></tr></thead><tbody>${dateRows || '<tr><td colspan="3" class="empty">No data</td></tr>'}</tbody></table>
       <h2>Payee-wise Summary</h2><table><thead><tr><th>Payee</th><th>Vouchers</th><th>Total Amount</th></tr></thead><tbody>${payeeRows || '<tr><td colspan="3" class="empty">No data</td></tr>'}</tbody></table>
       <script>window.onload=function(){window.focus();window.print();};<\/script></body></html>`);
@@ -1326,7 +1927,7 @@ export default function Expense() {
           </h1>
 
           <p>
-            Expense management · Reports · Voucher entry
+            Expense management · Reports · Voucher entry · Payment entry
           </p>
         </div>
 
@@ -1370,6 +1971,11 @@ export default function Expense() {
         {canViewExpenses && (
           <button type="button" className={activeExpenseTab === "existing" ? "active" : ""} onClick={() => setActiveExpenseTab("existing")} aria-current={activeExpenseTab === "existing" ? "page" : undefined}>
             <span className="expense-tab-icon">▣</span> Existing Expenses
+          </button>
+        )}
+        {canRecordPayment && (
+          <button type="button" className={activeExpenseTab === "payment" ? "active" : ""} onClick={() => setActiveExpenseTab("payment")} aria-current={activeExpenseTab === "payment" ? "page" : undefined}>
+            <span className="expense-tab-icon">₹</span> Payment Entry
           </button>
         )}
       </nav>
@@ -1519,7 +2125,7 @@ export default function Expense() {
 
           <div className="report-details-table">
             <h3>Filtered Expense Details</h3>
-            <div className="table-wrapper"><table><thead><tr><th>Date</th><th>Payee</th><th>Nature</th><th>Bill No</th><th>Amount</th><th>Status</th></tr></thead><tbody>{reportRows.length ? reportRows.map((item) => <tr key={item._id}><td>{formatDate(item.date)}</td><td>{item.payeeName || "-"}</td><td>{item.natureOfExpense || "-"}</td><td>{item.billNo || "-"}</td><td><strong>{formatAmount(item.amount)}</strong></td><td><span className={statusClass(item.status)}>{item.status || "pending"}</span></td></tr>) : <tr><td colSpan="6" className="report-empty-cell">No expenses match the selected filters.</td></tr>}</tbody></table></div>
+            <div className="table-wrapper"><table><thead><tr><th>Date</th><th>Payee</th><th>Nature</th><th>Bill No</th><th>Amount</th><th>Payment Status</th><th>Approval Status</th></tr></thead><tbody>{reportRows.length ? reportRows.map((item) => <tr key={item._id}><td>{formatDate(item.date)}</td><td>{item.payeeName || "-"}</td><td>{item.natureOfExpense || "-"}</td><td>{item.billNo || "-"}</td><td><strong>{formatAmount(item.amount)}</strong></td><td><span className={`payment-status ${(item.paymentStatus || "pending") === "completed" ? "completed" : "pending"}`}>{(item.paymentStatus || "pending") === "completed" ? "Payment Completed" : "Payment Pending"}</span></td><td><span className={statusClass(item.status)}>{item.status || "pending"}</span></td></tr>) : <tr><td colSpan="7" className="report-empty-cell">No expenses match the selected filters.</td></tr>}</tbody></table></div>
           </div>
           <p className="report-pdf-note">PDF button opens the print window. Choose “Save as PDF” in your browser to download the PDF file.</p>
         </section>
@@ -2029,29 +2635,32 @@ export default function Expense() {
                       </td>
 
                       <td>
-                        <strong>
-                          {formatAmount(
-                            expense.amount
-                          )}
-                        </strong>
+                        {(expense.paymentStatus || "pending") === "pending" ? (
+                          <button type="button" className="amount-document-button" title="Click to create a standard payment document" onClick={() => setPaymentDocumentExpense(expense)}>
+                            {formatAmount(expense.amount)}
+                          </button>
+                        ) : (
+                          <strong>{formatAmount(expense.amount)}</strong>
+                        )}
+                        {Number(expense.paidAmount || 0) > 0 && <small className="payment-paid-subtext">Paid: {formatAmount(expense.paidAmount)} · Due: {formatAmount(getExpenseDue(expense))}</small>}
                       </td>
 
                       <td>
-
-                        <span
-                          className={statusClass(
-                            expense.status
-                          )}
-                        >
-                          {expense.status ||
-                            "pending"}
+                        <span className={`payment-status ${(expense.paymentStatus || "pending") === "completed" ? "completed" : "pending"}`}>
+                          {(expense.paymentStatus || "pending") === "completed" ? "Payment Completed" : "Payment Pending"}
                         </span>
-
+                        <small className="approval-status-subtext">Approval: {expense.status || "pending"}</small>
                       </td>
 
                       <td>
 
                         <div className="action-buttons">
+
+                          {canRecordPayment && getExpenseDue(expense) > 0.009 && (
+                            <button type="button" className="payment-entry-action" onClick={() => openPaymentEntry(expense)}>
+                              Record Payment
+                            </button>
+                          )}
 
                           {isAdmin && (
                             <button
@@ -2123,6 +2732,242 @@ export default function Expense() {
         )}
 
       </section>
+      )}
+
+      {/* PAYMENT ENTRY */}
+      {canRecordPayment && activeExpenseTab === "payment" && (
+        <section className="expense-card payment-entry-card">
+          <div className="existing-header">
+            <div>
+              <h2>Payment Entry</h2>
+              <p>Record full or partial payments against existing expense vouchers.</p>
+            </div>
+            <span className="count-badge">{pendingPaymentExpenses.length} Pending</span>
+          </div>
+
+          <div className="payment-summary-grid">
+            <div><span>Pending Vouchers</span><strong>{pendingPaymentExpenses.length}</strong></div>
+            <div><span>Total Amount Due</span><strong>{formatAmount(totalPaymentDue)}</strong></div>
+            <div><span>Completed Vouchers</span><strong>{completedPaymentExpenses.length}</strong></div>
+          </div>
+
+          <div className="payment-import-panel">
+            <div className="payment-import-heading">
+              <div>
+                <h3>Import Bank / UPI Statement</h3>
+                <p>Upload Excel, CSV, PDF or a statement screenshot. The file is read into a preview; nothing is posted until you choose an expense and click Record Payment.</p>
+              </div>
+              {paymentImportRows.length > 0 && <button type="button" className="payment-import-clear" onClick={clearPaymentImport}>Clear Import</button>}
+            </div>
+            <div className="payment-import-upload-row">
+              <input
+                ref={paymentImportInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv,.pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff"
+                onChange={handlePaymentStatementFile}
+                disabled={paymentImportLoading}
+              />
+              {paymentImportLoading && <span className="payment-import-reading">Reading file and detecting transactions...</span>}
+            </div>
+            {paymentImportFileName && <div className="payment-import-meta"><strong>{paymentImportFileName}</strong>{paymentImportEngine && <span>Reader: {paymentImportEngine}</span>}</div>}
+            {paymentImportWarning && <div className="payment-import-warning">{paymentImportWarning}</div>}
+            {paymentImportRows.length > 0 && (
+              <>
+                <div className="payment-import-note">Review every row. Incoming credits and party-ledger invoice rows are shown for reference but cannot be posted as outgoing expense payments. Duplicate UTR/transaction references will be rejected.</div>
+                <div className="table-wrapper payment-import-table-wrap">
+                  <table className="payment-import-table">
+                    <thead>
+                      <tr><th>Date / Time</th><th>Description / Payee</th><th>Mode</th><th>UTR / Reference</th><th>Amount (₹)</th><th>Direction</th><th>Match Expense</th><th>Action</th></tr>
+                    </thead>
+                    <tbody>
+                      {paymentImportRows.map((row, index) => {
+                        const rowCanPost = row.kind === "bank_transaction" && row.direction === "debit" && !row.recorded;
+                        const compatibleExpenses = pendingPaymentExpenses.filter((expense) => getExpenseDue(expense) + 0.009 >= Number(row.amount || 0));
+                        return (
+                          <tr key={row.id || index} className={row.recorded ? "payment-import-recorded-row" : ""}>
+                            <td>
+                              <input type="date" value={row.date || ""} onChange={(event) => updateImportedPaymentRow(index, { date: event.target.value })} disabled={row.recorded} />
+                              {row.time && <small>{row.time}</small>}
+                            </td>
+                            <td className="payment-import-description-cell">
+                              <span>{row.description || row.payeeName || "-"}</span>
+                              {row.kind !== "bank_transaction" && <small>{row.kind === "receipt" ? "Incoming receipt - not an expense payment" : row.kind === "ledger_entry" ? "Party ledger entry - not a bank payment" : "Not confirmed as a bank payment"}</small>}
+                            </td>
+                            <td>{row.paymentMode === "upi" ? "UPI" : row.paymentMode === "bank_transfer" ? "Bank" : row.paymentMode === "cheque" ? "Cheque" : row.paymentMode === "cash" ? "Cash" : "Other"}</td>
+                            <td><input type="text" value={row.reference || ""} onChange={(event) => updateImportedPaymentRow(index, { reference: event.target.value })} disabled={row.recorded} /></td>
+                            <td><input type="number" min="0.01" step="0.01" value={row.amount || ""} onChange={(event) => updateImportedPaymentRow(index, { amount: event.target.value })} disabled={row.recorded} /></td>
+                            <td>
+                              <select value={row.direction || "unknown"} onChange={(event) => updateImportedPaymentRow(index, { direction: event.target.value })} disabled={row.recorded || row.kind === "ledger_entry" || row.kind === "receipt"}>
+                                <option value="unknown">Check</option><option value="debit">Debit / Outgoing</option><option value="credit">Credit / Incoming</option>
+                              </select>
+                            </td>
+                            <td>
+                              <select value={row.expenseId || ""} onChange={(event) => updateImportedPaymentRow(index, { expenseId: event.target.value })} disabled={row.recorded || !rowCanPost}>
+                                <option value="">Select pending expense</option>
+                                {compatibleExpenses.map((expense) => <option key={expense._id} value={expense._id}>{expense.payeeName} · {expense.natureOfExpense} · Due {formatAmount(getExpenseDue(expense))}</option>)}
+                              </select>
+                            </td>
+                            <td>
+                              {row.recorded ? <span className="payment-status completed">Recorded</span> : (
+                                <button type="button" className="payment-entry-action" disabled={!rowCanPost || !row.expenseId || row.saving} onClick={() => recordImportedPayment(row, index)}>
+                                  {row.saving ? "Saving..." : row.kind !== "bank_transaction" ? "Not a payment" : row.direction !== "debit" ? "Debit required" : "Record Payment"}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+
+          <form className="payment-entry-form" onSubmit={savePaymentEntry}>
+            <div className="payment-entry-title">Record Payment</div>
+            <div className="payment-form-grid">
+              <div className="full-width">
+                <label htmlFor="payment-expense-id">Select Expense / Payee *</label>
+                <select id="payment-expense-id" value={paymentForm.expenseId} onChange={handlePaymentExpenseChange} required>
+                  <option value="">Select pending expense</option>
+                  {pendingPaymentExpenses.map((item) => (
+                    <option key={item._id} value={item._id}>
+                      {formatDate(item.date)} · {item.payeeName} · {item.natureOfExpense} · Due {formatAmount(getExpenseDue(item))}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="payment-date">Payment Date *</label>
+                <input id="payment-date" type="date" value={paymentForm.paymentDate} onChange={(event) => setPaymentForm((previous) => ({ ...previous, paymentDate: event.target.value }))} required />
+              </div>
+              <div>
+                <label htmlFor="payment-amount">Payment Amount (₹) *</label>
+                <input id="payment-amount" type="number" min="0.01" step="0.01" value={paymentForm.amount} onChange={(event) => setPaymentForm((previous) => ({ ...previous, amount: event.target.value }))} required />
+              </div>
+              <div>
+                <label htmlFor="payment-mode">Payment Mode *</label>
+                <select id="payment-mode" value={paymentForm.paymentMode} onChange={(event) => setPaymentForm((previous) => ({ ...previous, paymentMode: event.target.value }))}>
+                  <option value="upi">G-Pay / UPI</option>
+                  <option value="bank_transfer">Bank Transfer / NEFT / RTGS</option>
+                  <option value="cash">Cash</option>
+                  <option value="cheque">Cheque</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="payment-reference">Transaction / Cheque No</label>
+                <input id="payment-reference" type="text" value={paymentForm.reference} onChange={(event) => setPaymentForm((previous) => ({ ...previous, reference: event.target.value }))} maxLength={150} placeholder="Enter transaction reference" />
+              </div>
+              <div className="full-width">
+                <label htmlFor="payment-remarks">Remarks</label>
+                <textarea id="payment-remarks" value={paymentForm.remarks} onChange={(event) => setPaymentForm((previous) => ({ ...previous, remarks: event.target.value }))} rows="2" maxLength={1000} placeholder="Optional payment note" />
+              </div>
+            </div>
+            <div className="payment-form-footer">
+              {paymentForm.expenseId && (() => { const selected = expenses.find((item) => item._id === paymentForm.expenseId); return selected ? <span>Current due: <strong>{formatAmount(getExpenseDue(selected))}</strong></span> : null; })()}
+              <button type="submit" className="primary-button" disabled={savingPayment || !pendingPaymentExpenses.length}>
+                {savingPayment ? "Saving Payment..." : "Save Payment Entry"}
+              </button>
+            </div>
+          </form>
+
+          <div className="payment-entry-title payment-register-title">Pending Payment Register</div>
+          <div className="table-wrapper">
+            <table className="payment-register-table">
+              <thead><tr><th>Date</th><th>Nature</th><th>Payee</th><th>Bill No</th><th>Amount</th><th>Paid</th><th>Due</th><th>Action</th></tr></thead>
+              <tbody>
+                {pendingPaymentExpenses.length ? pendingPaymentExpenses.map((item) => (
+                  <tr key={item._id}>
+                    <td>{formatDate(item.date)}</td><td>{item.natureOfExpense || "-"}</td><td>{item.payeeName || "-"}</td><td>{item.billNo || "-"}</td>
+                    <td>{formatAmount(item.amount)}</td><td>{formatAmount(item.paidAmount || 0)}</td><td><strong>{formatAmount(getExpenseDue(item))}</strong></td>
+                    <td><button type="button" className="payment-entry-action" onClick={() => setPaymentForm({ expenseId: item._id, paymentDate: getToday(), amount: getExpenseDue(item).toFixed(2), paymentMode: "upi", reference: "", remarks: "" })}>Select</button></td>
+                  </tr>
+                )) : <tr><td colSpan="8" className="report-empty-cell">There are no pending payments.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="payment-entry-title payment-register-title">Completed Payment Transactions</div>
+          <p className="payment-completed-help">Each row is an individual recorded payment. Select View / Download to create a receipt for that transaction only.</p>
+          <div className="table-wrapper">
+            <table className="payment-register-table completed-payment-table">
+              <thead><tr><th>Payment Date</th><th>Nature</th><th>Payee</th><th>Bill No</th><th>Mode</th><th>UTR / Reference</th><th>Transaction Amount</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody>
+                {completedPaymentTransactions.length ? completedPaymentTransactions.map(({ expense, payment, index }) => (
+                  <tr key={`${expense._id}-${payment._id || index}`}>
+                    <td>{formatDate(payment.paymentDate)}</td>
+                    <td>{expense.natureOfExpense || "-"}</td>
+                    <td>{expense.payeeName || "-"}</td>
+                    <td>{expense.billNo || "-"}</td>
+                    <td>{getPaymentModeLabel(payment.paymentMode)}</td>
+                    <td>{payment.reference || "-"}</td>
+                    <td><strong>{formatAmount(payment.amount)}</strong></td>
+                    <td><span className="payment-status completed">Payment Completed</span></td>
+                    <td><button type="button" className="payment-entry-action" onClick={() => setCompletedPaymentReceipt({ expense, payment, index })}>View / Download</button></td>
+                  </tr>
+                )) : <tr><td colSpan="9" className="report-empty-cell">No individual payment transaction details are recorded for completed expenses yet.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+          {completedExpensesWithoutPaymentHistory.length > 0 && (
+            <div className="payment-import-warning">
+              {completedExpensesWithoutPaymentHistory.length} older completed expense(s) have no individual payment history saved. A transaction-specific receipt cannot be created for those records until their payment details are entered.
+            </div>
+          )}
+        </section>
+      )}
+
+      {paymentDocumentExpense && (
+        <div className="modal-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) setPaymentDocumentExpense(null); }}>
+          <div className="payment-document-modal">
+            <div className="upload-modal-header">
+              <div><div className="modal-title-icon">▤</div><div><h2>Payment Document</h2><p>Download a standard expense payment voucher.</p></div></div>
+              <button type="button" className="close-modal-button" onClick={() => setPaymentDocumentExpense(null)}>×</button>
+            </div>
+            <div className="payment-document-body">
+              <div className="payment-document-status"><span className="payment-status pending">Payment Pending</span><strong>{formatAmount(paymentDocumentExpense.amount)}</strong></div>
+              <div><b>Payee:</b> {paymentDocumentExpense.payeeName || "-"}</div>
+              <div><b>Nature:</b> {paymentDocumentExpense.natureOfExpense || "-"}</div>
+              <div><b>Bill No:</b> {paymentDocumentExpense.billNo || "-"}</div>
+              <p>Select a download format. PDF opens the print dialog; choose “Save as PDF”. JPG and PNG download as image files.</p>
+              <div className="payment-document-format-actions">
+                <button type="button" onClick={() => downloadPaymentDocument("pdf")}>Download PDF</button>
+                <button type="button" onClick={() => downloadPaymentDocument("jpg")}>Download JPG</button>
+                <button type="button" onClick={() => downloadPaymentDocument("png")}>Download PNG</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {completedPaymentReceipt && (
+        <div className="modal-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) setCompletedPaymentReceipt(null); }}>
+          <div className="payment-document-modal completed-payment-receipt-modal">
+            <div className="upload-modal-header">
+              <div><div className="modal-title-icon">₹</div><div><h2>Completed Payment Details</h2><p>Download a receipt for this individual transaction.</p></div></div>
+              <button type="button" className="close-modal-button" onClick={() => setCompletedPaymentReceipt(null)}>×</button>
+            </div>
+            <div className="payment-document-body">
+              <div className="payment-document-status"><span className="payment-status completed">Payment Completed</span><strong>{formatAmount(completedPaymentReceipt.payment.amount)}</strong></div>
+              <div><b>Payment Date:</b> {formatDate(completedPaymentReceipt.payment.paymentDate)}</div>
+              <div><b>Payee:</b> {completedPaymentReceipt.expense.payeeName || "-"}</div>
+              <div><b>Nature:</b> {completedPaymentReceipt.expense.natureOfExpense || "-"}</div>
+              <div><b>Payment Mode:</b> {getPaymentModeLabel(completedPaymentReceipt.payment.paymentMode)}</div>
+              <div><b>Transaction / UTR:</b> {completedPaymentReceipt.payment.reference || "-"}</div>
+              <div><b>Bill No:</b> {completedPaymentReceipt.expense.billNo || "-"}</div>
+              <div><b>Remarks:</b> {completedPaymentReceipt.payment.remarks || "-"}</div>
+              <p>The downloaded receipt contains only this transaction, with the related expense voucher details and payment balance.</p>
+              <div className="payment-document-format-actions">
+                <button type="button" onClick={() => downloadCompletedPaymentReceipt("pdf")}>Download PDF</button>
+                <button type="button" onClick={() => downloadCompletedPaymentReceipt("jpg")}>Download JPG</button>
+                <button type="button" onClick={() => downloadCompletedPaymentReceipt("png")}>Download PNG</button>
+                <button type="button" className="payment-whatsapp-share-button" onClick={() => downloadCompletedPaymentReceipt("png", true)}>Share on WhatsApp</button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* SCANNED NATURE REVIEW / ADMIN-ONLY MASTER ADD */}
@@ -3297,6 +4142,67 @@ export default function Expense() {
           gap: 6px;
         }
 
+        .amount-document-button {
+          border: 0; background: transparent; color: #176b84; padding: 0;
+          font: 800 13px "Segoe UI", Arial, sans-serif; text-decoration: underline;
+          text-underline-offset: 3px; cursor: pointer;
+        }
+        .amount-document-button:hover { color: #123c55; }
+        .payment-paid-subtext,.approval-status-subtext { display:block; margin-top:5px; color:#6a7c86; font-size:10px; white-space:nowrap; }
+        .payment-status { display:inline-flex; align-items:center; padding:6px 9px; border-radius:3px; font-size:10px; font-weight:800; white-space:nowrap; }
+        .payment-status.pending { background:#fff3d6; border:1px solid #efd99d; color:#795b0c; }
+        .payment-status.completed { background:#e6f5eb; border:1px solid #b9dec6; color:#176b3a; }
+        .payment-entry-action { border:1px solid #b8d9d2; background:#eaf5f2; color:#21685f; padding:7px 9px; border-radius:3px; font-size:10px; font-weight:800; cursor:pointer; }
+        .payment-entry-action:hover { background:#d7ece6; }
+        .payment-import-panel { border:1px solid #cbdce4; background:#f4f8fa; padding:16px; margin:14px 0 20px; }
+        .payment-import-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:14px; }
+        .payment-import-heading h3 { margin:0 0 5px; color:#17374c; font-size:14px; font-weight:800; }
+        .payment-import-heading p { margin:0; max-width:850px; color:#607986; font-size:11px; line-height:1.5; }
+        .payment-import-upload-row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:13px; }
+        .payment-import-upload-row input[type=file] { max-width:100%; padding:8px; border:1px solid #cbd8df; background:#fff; color:#29495b; font-size:11px; }
+        .payment-import-reading { color:#176b64; font-size:11px; font-weight:800; }
+        .payment-import-meta { display:flex; gap:14px; flex-wrap:wrap; margin-top:9px; color:#607986; font-size:10px; }
+        .payment-import-meta strong { color:#17374c; }
+        .payment-import-warning { margin-top:9px; padding:9px 11px; background:#fff5dc; border:1px solid #ecd79c; color:#74580a; font-size:11px; }
+        .payment-import-note { margin:12px 0 8px; color:#526c78; font-size:10px; line-height:1.5; }
+        .payment-import-table { min-width:1250px; }
+        .payment-import-table th { background:#17445d; color:#fff; }
+        .payment-import-table td { vertical-align:middle; }
+        .payment-import-table input,.payment-import-table select { width:100%; min-width:105px; border:1px solid #cbd8df; background:#fff; padding:7px; border-radius:3px; color:#203c4e; font-size:10px; }
+        .payment-import-description-cell { min-width:230px; max-width:340px; white-space:normal; line-height:1.45; }
+        .payment-import-description-cell small { display:block; margin-top:5px; color:#8a650c; font-size:9px; }
+        .payment-import-table td small { display:block; color:#607986; margin-top:4px; font-size:9px; }
+        .payment-import-recorded-row { background:#eef8f1; }
+        .payment-import-clear { border:1px solid #cbd8df; background:#fff; color:#31566a; padding:8px 12px; font-size:10px; font-weight:800; cursor:pointer; }
+        .payment-entry-card { margin-bottom:18px; }
+        .payment-summary-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:16px 0 20px; }
+        .payment-summary-grid > div { border:1px solid #d7e1e6; background:#f6fafb; padding:15px; border-radius:3px; }
+        .payment-summary-grid span { display:block; color:#607986; font-size:11px; margin-bottom:6px; }
+        .payment-summary-grid strong { display:block; color:#17374c; font-size:18px; }
+        .payment-entry-form { border:1px solid #d7e1e6; background:#fbfdfd; padding:18px; margin:10px 0 20px; }
+        .payment-entry-title { color:#17374c; font-size:15px; font-weight:800; margin:0 0 14px; padding-bottom:9px; border-bottom:1px solid #d7e1e6; }
+        .payment-form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+        .payment-form-grid > div { display:flex; flex-direction:column; gap:6px; }
+        .payment-form-grid .full-width { grid-column:1/-1; }
+        .payment-form-grid label { color:#526a77; font-size:11px; font-weight:800; }
+        .payment-form-grid input,.payment-form-grid select,.payment-form-grid textarea { width:100%; min-height:39px; padding:9px 10px; border:1px solid #cbd8df; border-radius:3px; background:#fff; color:#203c4e; font:12px "Segoe UI",Arial,sans-serif; }
+        .payment-form-grid textarea { resize:vertical; }
+        .payment-form-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:16px; flex-wrap:wrap; color:#526a77; font-size:12px; }
+        .payment-register-title { margin:22px 0 10px; }
+        .payment-register-table { min-width:900px; }
+        .payment-register-table.completed-payment-table { min-width:1120px; }
+        .payment-completed-help { margin:-5px 0 10px; color:#607986; font-size:11px; line-height:1.5; }
+        .payment-document-modal.completed-payment-receipt-modal { width:min(620px,100%); }
+        .payment-document-modal { width:min(560px,100%); background:#fff; border-radius:8px; box-shadow:0 25px 70px rgba(0,0,0,.22); overflow:hidden; }
+        .payment-document-body { padding:20px 24px 24px; color:#354e5d; font-size:12px; }
+        .payment-document-body > div:not(.payment-document-status) { margin:8px 0; }
+        .payment-document-status { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
+        .payment-document-status strong { color:#17374c; font-size:17px; }
+        .payment-document-body p { color:#71838e; line-height:1.55; margin:16px 0; }
+        .payment-document-format-actions { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; margin-top:18px; }
+        .payment-document-format-actions button { border:1px solid #cbdde2; background:#eaf3f5; color:#173f55; border-radius:3px; min-height:42px; padding:9px; font-size:11px; font-weight:800; cursor:pointer; }
+        .payment-document-format-actions button:hover { background:#d9e9ed; }
+
         .approve-button,
         .reject-button,
         .delete-button {
@@ -3879,6 +4785,11 @@ export default function Expense() {
         .expense-page .table-wrapper table tbody tr:hover { background:#f3f8fa; }
         @media(max-width:700px) {
           .expense-page { padding:14px; }
+          .payment-summary-grid { grid-template-columns:1fr; }
+          .payment-form-grid { grid-template-columns:1fr; }
+          .payment-form-grid .full-width { grid-column:auto; }
+          .payment-document-format-actions { grid-template-columns:1fr; }
+          .payment-document-status { align-items:flex-start; flex-direction:column; }
           .expense-page .expense-header { margin:-14px -14px 0; padding:13px 14px; align-items:flex-start; }
           .expense-tabs { margin:0 -14px 14px; padding:8px 14px; }
           .expense-tabs button { min-width:150px; padding:9px 11px; }
